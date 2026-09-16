@@ -2800,16 +2800,8 @@ class ScaleElasticEPReqOutput(BaseReq, kw_only=True):
     new_ep_size: int = 0
     pending_ep_size: Optional[int] = None
     scale_phase: str = "idle"
-    required_ep_size: Optional[int] = None  # Width a waiting recover joiner sized for.
-    retry_when_joiner_announces: bool = False  # No joiner announced yet; resend later.
-
-
-class ElasticControlOutput(BaseReq, kw_only=True):
-    """A control reply stamped with its sender's DP rank, so a fan-out that narrows
-    mid-call can drop the replies retirees sent and wait on the survivors."""
-
-    sender_dp_rank: int
-    payload: PickleWrapper
+    terminal: bool = False
+    effective_ep_size: int = 0
 
 
 class GetInternalStateReq(BaseReq, kw_only=True):
