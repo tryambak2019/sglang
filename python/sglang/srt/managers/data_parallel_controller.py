@@ -471,9 +471,14 @@ class DataParallelController:
                 # so every DP rank gets the abort on the socket its requests use.
                 (AbortReq, self.send_to_all_workers),
                 (ActiveRanksOutput, self.update_active_ranks),
-                (ElasticScaleUpdateReq, self._dispatch_elastic_scale_update),
-                (ElasticDrainClearReq, lambda _: self._draining_slots.clear()),
-                (ScaleElasticEPReqInput, self._dispatch_elastic_scale_request),
+                (
+                    ElasticScaleUpdateReq,
+                    lambda msg: (
+                        self.add_elastic_workers(msg.slot_offset, msg.slot_count)
+                        if msg.terminal and msg.success
+                        else None
+                    ),
+                ),
             ]
         )
         self._request_dispatcher.add_fallback_fn(self.send_control_message)

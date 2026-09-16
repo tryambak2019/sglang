@@ -7662,6 +7662,17 @@ class Scheduler(
         old_ep_size = ElasticEPStateManager.get_effective_ep_size()
         new_ep_size = recv_req.new_ep_size
         max_ep_size = get_parallel().max_world_size
+        operation_id = recv_req.operation_id
+        runtime_instance_id = recv_req.runtime_instance_id
+
+        if operation_id is None or runtime_instance_id is None:
+            return ScaleElasticEPReqOutput(
+                success=False,
+                message="Elastic EP scale requests require runtime and operation IDs.",
+                operation_id=operation_id,
+                old_ep_size=old_ep_size,
+                new_ep_size=new_ep_size,
+            )
 
         logger.debug(
             "[Elastic EP][scale] request received: new_ep_size=%d "
@@ -7674,7 +7685,11 @@ class Scheduler(
         def _reject(message: str, **extra) -> ScaleElasticEPReqOutput:
             return ScaleElasticEPReqOutput(
                 success=False,
-                message=message,
+                message=(
+                    f"new_ep_size ({new_ep_size}) must be greater than current "
+                    f"effective_ep_size ({old_ep_size})."
+                ),
+                operation_id=operation_id,
                 old_ep_size=old_ep_size,
                 new_ep_size=new_ep_size,
                 **extra,
@@ -7712,6 +7727,7 @@ class Scheduler(
                     f"new_ep_size ({new_ep_size}) exceeds --max-ep-size "
                     f"({max_ep_size}). Restart with a larger --max-ep-size."
                 ),
+                operation_id=operation_id,
                 old_ep_size=old_ep_size,
                 new_ep_size=new_ep_size,
             )
@@ -7755,78 +7771,28 @@ class Scheduler(
                     else "A previous scale operation has not completed yet. Wait "
                     "until all pending ranks have joined before issuing another scale."
                 ),
+                conflict=True,
+                operation_id=operation_id,
                 old_ep_size=old_ep_size,
                 new_ep_size=new_ep_size,
                 pending_ep_size=ElasticEPStateManager.get_pending_ep_size(),
                 scale_phase=ElasticEPStateManager.get_scale_phase(),
             )
 
-        if new_ep_size < old_ep_size:
-            # Deferred from init so a fault-tolerance-only deployment, which never
-            # retires a rank, is not held to a mooncake it does not need.
-            from sglang.srt.elastic_ep.elastic_ep import assert_shrink_supported
-
-            try:
-                assert_shrink_supported()
-            except RuntimeError as exc:
-                return _reject(str(exc))
-
-        # Grow-only: recover-mode (retired slot) vs scale-mode (append); no mixing.
-        pending_recover_ranks: List[int] = []
-        if new_ep_size > old_ep_size:
-            launch_ep = (
-                self.server_args.elastic_ep_initial_size or self.server_args.tp_size
-            )
-            active = ElasticEPStateManager.instance().active_ranks_cpu
-            recover_slots, scale_slots = [], []
-            for slot in range(old_ep_size, new_ep_size):
-                retired = slot < launch_ep and (active is None or not int(active[slot]))
-                (recover_slots if retired else scale_slots).append(slot)
-            if recover_slots and scale_slots:
-                return _reject(
-                    f"Mixed grow (recover {recover_slots} + scale {scale_slots}) "
-                    "unsupported; grow into retired slots first, then append."
-                )
-            # A joiner sizes its expert map to the top of its own span; a target off
-            # that width kills the joiner when it receives the map.
-            if recover_slots:
-                from sglang.srt.elastic_ep.elastic_ep import announced_recover_widths
-
-                widths = announced_recover_widths(recover_slots)
-                if widths is None:
-                    return _reject(
-                        f"No joiner has announced on slots {recover_slots} yet, so "
-                        "the width to grow to is not known. Retry once it has started.",
-                        retry_when_joiner_announces=True,
-                    )
-                if len(widths) > 1:
-                    return _reject(
-                        f"The joiners waiting on slots {recover_slots} join at widths "
-                        f"{sorted(widths)}. Grow to {min(widths)} first, then on.",
-                    )
-                (required,) = widths
-                if required > new_ep_size:
-                    return _reject(
-                        f"Grow to {new_ep_size} cannot serve the joiner waiting on "
-                        f"slots {recover_slots}: it joins at width {required}. "
-                        f"Grow to {required} first, then shrink to {new_ep_size}.",
-                        required_ep_size=required,
-                    )
-                if required < new_ep_size:
-                    return _reject(
-                        f"Grow to {new_ep_size} cannot serve the joiner waiting on "
-                        f"slots {recover_slots}: it joins at width {required}. "
-                        f"Grow to {required} first, then on to {new_ep_size}.",
-                    )
-            pending_recover_ranks = recover_slots
-
-        if not ElasticEPStateManager.request_scale(new_ep_size, pending_recover_ranks):
+        if not ElasticEPStateManager.request_scale(
+            new_ep_size,
+            runtime_instance_id,
+            operation_id,
+            recv_req.expected_joining_member_ids,
+        ):
             return ScaleElasticEPReqOutput(
                 success=False,
                 message=(
                     "Failed to queue elastic EP scale: no elastic state or "
                     "scale already pending."
                 ),
+                conflict=True,
+                operation_id=operation_id,
                 old_ep_size=old_ep_size,
                 new_ep_size=new_ep_size,
                 pending_ep_size=ElasticEPStateManager.get_pending_ep_size(),
@@ -7843,6 +7809,7 @@ class Scheduler(
         return ScaleElasticEPReqOutput(
             success=True,
             message=f"Scaling initiated from {old_ep_size} to {new_ep_size}",
+            operation_id=operation_id,
             old_ep_size=old_ep_size,
             new_ep_size=new_ep_size,
             pending_ep_size=ElasticEPStateManager.get_pending_ep_size(),

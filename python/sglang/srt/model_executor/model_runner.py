@@ -645,21 +645,27 @@ class ModelRunner:
             return
         is_scale = get_exec().moe.is_ep_scale_joiner
         parallel = get_parallel()
-        offset = parallel.ep_join_rank_offset
-        width = offset + parallel.tp_size
-        # Ahead of the announce below, which is what lets survivors write our inbox.
-        clear_expert_map_inbox(parallel.tp_rank + offset)
-        # Before the announce, so every epoch minted for this grow sits above our floor;
-        # seeding later lets this rank adopt a stale epoch and cross a barrier alone.
-        seed_barrier_epochs()
-        if is_scale:
-            dist.barrier(group=parallel.tp_group.cpu_group)
-            if parallel.tp_rank == 0:
-                register_scale_cohort(offset, width, self._elastic_cuda_graph_enabled())
-            join_scale_process_group()
-            get_context().override("elastic_ep.scale_join", ep_size=width)
-        else:
-            join_process_groups()
+        join_effective_ep_size = parallel.ep_join_rank_offset + parallel.tp_size
+        dist.barrier(group=parallel.tp_group.cpu_group)
+        if parallel.tp_rank == 0:
+            cohort = register_scale_cohort(
+                parallel.ep_join_rank_offset,
+                join_effective_ep_size,
+                get_exec().moe.elastic_ep_scale_timeout,
+                get_parallel().elastic_ep_member_id,
+                cuda_graph_enabled=self._elastic_cuda_graph_enabled(),
+            )
+            logger.info(
+                "[Elastic EP][joiner] Assigned runtime=%s operation=%s "
+                "rank_offset=%d target_ep_size=%d",
+                cohort.runtime_instance_id,
+                cohort.operation_id,
+                cohort.rank_offset,
+                cohort.target_ep_size,
+            )
+        dist.barrier(group=parallel.tp_group.cpu_group)
+        join_scale_process_group()
+        get_context().override("elastic_ep.scale_join", ep_size=join_effective_ep_size)
 
         global_ep_rank = parallel.tp_rank + offset
         # What our weights were loaded against; the broadcast overwrites it in place.
@@ -2681,6 +2687,8 @@ class ModelRunner:
         self._pending_elastic_scale_update = ElasticScaleUpdateReq(
             success=False,
             effective_ep_size=effective_size,
+            operation_id=ElasticEPStateManager.get_operation_id(),
+            scale_phase="failed",
             error=error,
         )
 
@@ -2765,10 +2773,20 @@ class ModelRunner:
         if self._elastic_global_rank() == 0:
             from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
-            # Mixed grows are rejected, so a recover batch is the contiguous tail too.
+            cohort = get_scale_cohort(effective_size)
             self._pending_elastic_scale_update = ElasticScaleUpdateReq(
                 success=True,
                 effective_ep_size=target_size,
+                operation_id=ElasticEPStateManager.get_operation_id(),
+                scale_phase="serving_expanded",
+                joining_rank_offset=effective_size,
+                joining_rank_count=target_size - effective_size,
+                ready_rank_count=target_size - effective_size,
+                joining_member_ids=(
+                    [cohort.member_id]
+                    if cohort is not None and cohort.member_id is not None
+                    else []
+                ),
                 slot_offset=effective_dp_size,
                 slot_count=target_dp_size - effective_dp_size,
                 direction="grow",
@@ -2930,45 +2948,87 @@ class ModelRunner:
         pending_recover = list(state.pending_recover_ranks)
 
         if state.scale_phase == "waiting_for_cohort":
-            # Only survivors vote: the tally is sized by the voter's own width, so a
-            # rank already at the target counts in a namespace nobody reads.
-            if not pending_recover:
-                cohort = get_scale_cohort(effective_size)
-                # Survivors read the cohort key microseconds apart, so one can
-                # branch into the scale path while peers post another mlp_sync.
-                # Branch together or not at all, under a sub-watchdog budget.
-                budget = float(self.server_args.elastic_ep_scale_timeout)
-                if state.pending_since is not None:
-                    budget -= time.monotonic() - state.pending_since
-                budget = max(1.0, min(budget, self.server_args.watchdog_timeout / 3.0))
-                try:
-                    unanimous = cohort_vote_via_store(
-                        cohort is not None,
-                        effective_size,
-                        tag=f"admit{pending_size}",
-                        timeout_s=budget,
-                    )
-                except RuntimeError as exc:
-                    logger.warning("[Elastic EP] cohort vote not settled yet (%s)", exc)
-                    return
-                if not unanimous:
-                    return
-                try:
-                    if cohort.target_ep_size != pending_size:
-                        raise ValueError(
-                            f"Requested target EP size {pending_size} does not match "
-                            f"joining cohort target {cohort.target_ep_size}"
-                        )
-                    validate_scale_cohort_topology(cohort)
-                    if cohort.cuda_graph_enabled != self._elastic_cuda_graph_enabled():
-                        raise ValueError(
-                            "Primary and joining cohort must use the same CUDA graph "
-                            "configuration for Elastic EP scale-up"
-                        )
-                    self._validate_elastic_cuda_graph_recapture()
-                except ValueError as exc:
-                    self._fail_scale(str(exc), effective_size)
-                    return
+            cohort = get_scale_cohort(effective_size)
+            if cohort is None:
+                return
+            if (
+                cohort.target_ep_size != pending_size
+                or cohort.operation_id != state.operation_id
+                or cohort.runtime_instance_id != state.runtime_instance_id
+            ):
+                error = (
+                    "Joining cohort does not match the pending scale operation: "
+                    f"cohort=(runtime={cohort.runtime_instance_id}, "
+                    f"operation={cohort.operation_id}, target={cohort.target_ep_size}), "
+                    f"pending=(runtime={state.runtime_instance_id}, "
+                    f"operation={state.operation_id}, target={pending_size})."
+                )
+                ElasticEPStateManager.fail_scale(error)
+                self._reset_eplb_after_elastic_scale_failure()
+                self._report_elastic_scale_failure(error, effective_size)
+                if (
+                    get_parallel().tp_rank == 0
+                    and not get_exec().moe.is_ep_scale_joiner
+                ):
+                    logger.error("[Elastic EP] %s", error)
+                return
+            try:
+                validate_scale_cohort_topology(cohort)
+            except ValueError as exc:
+                error = str(exc)
+                ElasticEPStateManager.fail_scale(error)
+                self._reset_eplb_after_elastic_scale_failure()
+                self._report_elastic_scale_failure(error, effective_size)
+                if (
+                    get_parallel().tp_rank == 0
+                    and not get_exec().moe.is_ep_scale_joiner
+                ):
+                    logger.error("[Elastic EP] %s", error)
+                return
+            cuda_graph_enabled = self._elastic_cuda_graph_enabled()
+            if cohort.cuda_graph_enabled != cuda_graph_enabled:
+                error = (
+                    "Primary and joining cohort must use the same CUDA graph "
+                    "configuration for Elastic EP scale-up"
+                )
+                ElasticEPStateManager.fail_scale(error)
+                self._reset_eplb_after_elastic_scale_failure()
+                self._report_elastic_scale_failure(error, effective_size)
+                if (
+                    get_parallel().tp_rank == 0
+                    and not get_exec().moe.is_ep_scale_joiner
+                ):
+                    logger.error("[Elastic EP] %s", error)
+                return
+            try:
+                self._validate_elastic_cuda_graph_recapture()
+            except ValueError as exc:
+                error = str(exc)
+                ElasticEPStateManager.fail_scale(error)
+                self._reset_eplb_after_elastic_scale_failure()
+                self._report_elastic_scale_failure(error, effective_size)
+                if (
+                    get_parallel().tp_rank == 0
+                    and not get_exec().moe.is_ep_scale_joiner
+                ):
+                    logger.error("[Elastic EP] %s", error)
+                return
+            if self.tp_rank == 0 and not get_exec().moe.is_ep_scale_joiner:
+                from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
+
+                self._pending_elastic_scale_update = ElasticScaleUpdateReq(
+                    success=True,
+                    terminal=False,
+                    effective_ep_size=effective_size,
+                    operation_id=state.operation_id,
+                    scale_phase="cohort_ready",
+                    joining_rank_offset=cohort.rank_offset,
+                    joining_rank_count=pending_size - effective_size,
+                    ready_rank_count=cohort.ready_rank_count,
+                    joining_member_ids=(
+                        [cohort.member_id] if cohort.member_id is not None else []
+                    ),
+                )
             if not ElasticEPStateManager.begin_scale():
                 return
 
