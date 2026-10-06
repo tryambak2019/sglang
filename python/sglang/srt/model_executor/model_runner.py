@@ -2951,16 +2951,16 @@ class ModelRunner:
                 ):
                     logger.error("[Elastic EP] %s", error)
                 return
-            # Fault recovery is Mooncake's peer-state path; nixl only reports the fault.
-            if get_exec().moe.elastic_ep_backend != "mooncake":
-                return
-            active_cpu = state.active_ranks_cpu.detach().numpy()
-            ranks_to_recover = [i for i in range(effective_size) if not active_cpu[i]]
-            if not ranks_to_recover:
-                return
-            current_platform.synchronize()
-            if try_recover_faulted_ranks(ranks_to_recover):
-                self._finalize_recovered_ep_ranks(ranks_to_recover)
+
+            recovered = maybe_recover_ep_ranks(
+                tp_group=get_parallel().tp_group,
+                eplb_manager=self.eplb_manager,
+                model_config=self.model_config,
+                moe_ep_rank=self._elastic_global_rank(),
+            )
+            if recovered:
+                self.forward_pass_id = 0
+                ElasticEPStateManager.mark_recovery_slot_restored()
             return
 
         # Shrinks run from is_shrink_pending(), whose timeout also abandons the FSM;

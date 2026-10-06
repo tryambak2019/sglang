@@ -617,6 +617,48 @@ class ElasticEPStateManager:
         return True
 
     @classmethod
+    def mark_recovery_slot_restored(cls) -> None:
+        inst = cls._instance
+        if inst is None or inst.recovery_phase != "restoring":
+            return
+        RecoveryLifecycle(inst.recovery_phase).advance("slot_restored")
+        inst.recovery_phase = "slot_restored"
+
+    @classmethod
+    def begin_recovery_warmup(cls, operation_id: str) -> bool:
+        inst = cls._instance
+        if (
+            inst is None
+            or inst.recovery_operation_id != operation_id
+            or inst.recovery_phase != "slot_restored"
+        ):
+            return False
+        RecoveryLifecycle(inst.recovery_phase).advance("warming_up")
+        inst.recovery_phase = "warming_up"
+        return True
+
+    @classmethod
+    def complete_recovery_warmup(cls, operation_id: str, *, success: bool) -> bool:
+        inst = cls._instance
+        if (
+            inst is None
+            or inst.recovery_operation_id != operation_id
+            or inst.recovery_phase != "warming_up"
+        ):
+            return False
+        if not success:
+            inst.last_error = "Replacement-including recovery warmup failed."
+            return False
+        RecoveryLifecycle(inst.recovery_phase).advance(
+            "ready", warmup_succeeded=True
+        )
+        inst.recovery_phase = "ready"
+        inst.recovery_warmup_succeeded = True
+        inst.operation_succeeded = True
+        inst.last_error = None
+        return True
+
+    @classmethod
     def get_operation_id(cls) -> Optional[str]:
         inst = cls._instance
         return inst.operation_id if inst is not None else None
@@ -1738,6 +1780,59 @@ def get_healthy_expert_location_src_rank(
         "No healthy rank found for broadcasting expert location metadata. "
         "All ranks are marked as elastic_ep_rejoin."
     )
+
+
+def maybe_recover_ep_ranks(
+    *,
+    tp_group: parallel_state.GroupCoordinator,
+    eplb_manager: EPLBManager,
+    model_config: ModelConfig,
+    moe_ep_rank: int,
+) -> bool:
+    # TODO(perf): `active_ranks.all()` on a CUDA tensor triggers host-device
+    # synchronization, and this function is on the forward-path.
+    # This check only runs when `--elastic-ep-backend` is enabled, so the
+    # synchronization overhead does not propagate to other configs.
+    # Leave for future optimization of the elastic EP path.
+    if tp_group.active_ranks.all() and tp_group.active_ranks_cpu.all():
+        return False
+
+    tp_active_ranks = tp_group.active_ranks.detach().cpu().numpy()
+    tp_active_ranks_cpu = tp_group.active_ranks_cpu.detach().numpy()
+    tp_active_ranks &= tp_active_ranks_cpu
+    # NOTE: `ranks_to_recover` uses indices in `tp_group`. For the current
+    # Mooncake elastic EP implementation we assume `--pp-size=1`, so the
+    # tp-group index is the same as the global rank index.
+    ranks_to_recover = [
+        i for i in range(len(tp_active_ranks)) if not tp_active_ranks[i]
+    ]
+    state = ElasticEPStateManager.instance()
+    if state is not None and state.recovery_phase == "restoring":
+        expected_rank = state.recovery_rank_offset
+        if ranks_to_recover != [expected_rank]:
+            ElasticEPStateManager.fail_recovery(
+                "Recovery operation no longer matches the inactive slot set."
+            )
+            return False
+
+    # try_recover_ranks polls peer state via Mooncake EP backend.
+    # Mooncake's internal semantics guarantee that all ranks observe
+    # consistent peer readiness state, so collective operations below
+    # are safe even though polling appears local.
+    if ranks_to_recover and try_recover_ranks(ranks_to_recover):
+        eplb_manager.reset_generator()
+        broadcast_global_expert_location_metadata(
+            model_config=model_config,
+            moe_ep_rank=moe_ep_rank,
+            src_rank=get_healthy_expert_location_src_rank(
+                invoked_in_elastic_ep_rejoin_path=False
+            ),
+        )
+        ElasticEPStateManager.instance().reset()
+        logger.info(f"recover ranks {ranks_to_recover} done")
+        return True
+
+    return False
 
 
 def maybe_rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
