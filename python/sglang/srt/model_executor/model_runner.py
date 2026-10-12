@@ -1387,6 +1387,7 @@ class ModelRunner:
         )
 
         ElasticEPStateManager.instance().reset()
+        ElasticEPStateManager.mark_recovery_slot_restored()
 
     def get_or_create_fused_sparse_kv_manager(self, sparse_topk: int):
         if not (
