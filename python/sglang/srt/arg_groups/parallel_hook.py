@@ -904,15 +904,12 @@ def handle_elastic_ep(server_args: Any):
         assert cfg.elastic_ep_backend is not None, (
             "--elastic-ep-join-mode requires --elastic-ep-backend to be set."
         )
-        assert not (
-            cfg.ep_join_mode == "recover"
-            and cfg.moe_a2a_backend == "mooncake"
-            and should_use_elastic_mooncake_ep(
-                max_ep_size=cfg.max_ep_size,
-                elastic_ep_initial_size=cfg.elastic_ep_initial_size,
-                tp_size=cfg.tp_size,
+        if cfg.ep_join_mode == "recover":
+            assert cfg.elastic_ep_backend == "mooncake", (
+                "Elastic EP fixed-slot recovery requires "
+                "--elastic-ep-backend mooncake for process-group membership "
+                f"recovery (got {cfg.elastic_ep_backend})."
             )
-        ), "Elastic Mooncake EP Buffer does not support --elastic-ep-join-mode recover."
         if cfg.ep_join_mode == "scale":
             assert cfg.node_rank == 1, (
                 "Elastic EP scale-up requires one joining TP group at "
