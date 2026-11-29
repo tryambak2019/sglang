@@ -2716,7 +2716,11 @@ class ModelRunner:
         pending_size = ElasticEPStateManager.get_pending_ep_size()
 
         if pending_size is None:
-            if state is not None and state.has_scaled:
+            if (
+                state is not None
+                and state.has_scaled
+                and state.recovery_operation_id is None
+            ):
                 # Silent: marking the state failed would block every future scale.
                 return
             # Fault recovery is Mooncake's peer-state path; nixl only reports the fault.
