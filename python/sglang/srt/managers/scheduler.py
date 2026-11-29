@@ -175,6 +175,8 @@ from sglang.srt.managers.io_struct import (
     FinishReasonDict,
     FlushCacheReqInput,
     FreezeGCReq,
+    GetElasticEPRecoveryReqInput,
+    GetElasticEPRecoveryReqOutput,
     GetHiCacheL3LayoutReq,
     GetHiCacheL3LayoutReqOutput,
     GetInternalStateReq,
@@ -190,11 +192,15 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
     MMInputsProcessError,
+    ObserveElasticEPAllocationReqInput,
+    ObserveElasticEPAllocationReqOutput,
     OpenSessionReqInput,
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PluginWeightUpdateReqInput,
     ProfileReq,
+    RecoverElasticEPAllocationReqInput,
+    RecoverElasticEPAllocationReqOutput,
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     ReleaseUocrDocReqInput,
@@ -223,6 +229,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+    WarmupElasticEPRecoveryReqInput,
+    WarmupElasticEPRecoveryReqOutput,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
@@ -2138,6 +2146,22 @@ class Scheduler(
                 (ContinueGenerationReqInput, self.continue_generation),
                 (ConfigureLoggingReq, self.configure_logging),
                 (ScaleElasticEPReqInput, self.handle_scale_elastic_ep),
+                (
+                    ObserveElasticEPAllocationReqInput,
+                    self.handle_observe_elastic_ep_allocation,
+                ),
+                (
+                    RecoverElasticEPAllocationReqInput,
+                    self.handle_recover_elastic_ep_allocation,
+                ),
+                (
+                    GetElasticEPRecoveryReqInput,
+                    self.handle_get_elastic_ep_recovery,
+                ),
+                (
+                    WarmupElasticEPRecoveryReqInput,
+                    self.handle_warmup_elastic_ep_recovery,
+                ),
                 (DumperControlReqInput, self.handle_dumper_control),
                 (AddExternalCorpusReqInput, self.add_external_corpus),
                 (
@@ -7034,6 +7058,286 @@ class Scheduler(
         ):
             self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
         self._resume_pause()
+
+    def handle_warmup_elastic_ep_recovery(
+        self, recv_req: WarmupElasticEPRecoveryReqInput
+    ) -> WarmupElasticEPRecoveryReqOutput:
+        """Run one correlated internal forward on every committed live member."""
+        from sglang.srt.elastic_ep.allocation_recovery_store import (
+            begin_recovery_warmup,
+            complete_recovery_warmup_from_acknowledgements,
+            fail_recovery_operation,
+            record_recovery_acknowledgement,
+        )
+
+        responder_rank = get_parallel().dp_rank
+        if responder_rank is None:
+            responder_rank = 0
+        try:
+            state = begin_recovery_warmup(
+                recv_req.runtime_instance_id,
+                recv_req.operation_id,
+                recv_req.correlation_id,
+            )
+            self.tp_worker.model_runner.run_elastic_recovery_warmup()
+            if responder_rank in state.target_ranks:
+                record_recovery_acknowledgement(
+                    state,
+                    stage="warmup_ready",
+                    rank=responder_rank,
+                )
+            state = complete_recovery_warmup_from_acknowledgements(
+                recv_req.runtime_instance_id,
+                recv_req.operation_id,
+            )
+            return WarmupElasticEPRecoveryReqOutput(
+                success=True,
+                message="Correlated internal recovery forward completed.",
+                operation_id=recv_req.operation_id,
+                responder_rank=responder_rank,
+                recovery_phase=state.phase.value,
+            )
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}: {exc}"
+            try:
+                fail_recovery_operation(
+                    recv_req.runtime_instance_id,
+                    recv_req.operation_id,
+                    error,
+                )
+            except RuntimeError:
+                logger.warning(
+                    "[Elastic EP] could not retain warmup failure",
+                    exc_info=True,
+                )
+            logger.exception(
+                "[Elastic EP] internal recovery warmup failed on rank %d",
+                responder_rank,
+            )
+            return WarmupElasticEPRecoveryReqOutput(
+                success=False,
+                message=error,
+                operation_id=recv_req.operation_id,
+                responder_rank=responder_rank,
+                recovery_phase="failed",
+            )
+
+    def handle_get_elastic_ep_recovery(
+        self, recv_req: GetElasticEPRecoveryReqInput
+    ) -> GetElasticEPRecoveryReqOutput:
+        from sglang.srt.elastic_ep.allocation_recovery_store import get_recovery_state
+
+        state = get_recovery_state(
+            recv_req.runtime_instance_id,
+            recv_req.operation_id,
+        )
+        if state is None:
+            return GetElasticEPRecoveryReqOutput(
+                found=False,
+                operation_id=recv_req.operation_id,
+            )
+        return GetElasticEPRecoveryReqOutput(
+            found=True,
+            operation_id=recv_req.operation_id,
+            recovery_phase=state.phase.value,
+            terminal=state.is_terminal,
+            last_error=state.last_error,
+            admitted_ranks=sorted(state.admitted_ranks),
+            committed_ranks=sorted(state.committed_ranks),
+            ready_ranks=sorted(state.ready_ranks),
+            survivor_ranks=sorted(state.survivor_ranks),
+        )
+
+    def handle_observe_elastic_ep_allocation(
+        self, recv_req: ObserveElasticEPAllocationReqInput
+    ) -> ObserveElasticEPAllocationReqOutput:
+        """Retain one range-scoped fencing observation on a live survivor."""
+        from sglang.srt.elastic_ep.allocation_recovery import RecoveryRange
+        from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+        from sglang.srt.elastic_ep.runtime_topology import (
+            AllocationMembershipObservation,
+            publish_membership_observation,
+        )
+
+        try:
+            rank_range = RecoveryRange(
+                recv_req.rank_offset,
+                recv_req.rank_count,
+            )
+            elastic_state = ElasticEPStateManager.instance()
+            if elastic_state is None or elastic_state.active_ranks_cpu is None:
+                raise RuntimeError("Elastic EP active-rank state is unavailable.")
+            active = [bool(value) for value in elastic_state.active_ranks_cpu.tolist()]
+            live_target = [rank for rank in rank_range.ranks if active[rank]]
+            if live_target:
+                raise RuntimeError(
+                    "Cannot retain unavailable membership while target ranks remain "
+                    f"active: {live_target}."
+                )
+            observation = AllocationMembershipObservation(
+                runtime_instance_id=recv_req.runtime_instance_id,
+                topology_generation=recv_req.topology_generation,
+                allocation_id=recv_req.allocation_id,
+                rank_range=rank_range,
+                failed_allocation_incarnation=(recv_req.failed_allocation_incarnation),
+                membership_epoch=recv_req.membership_epoch,
+            )
+            key = publish_membership_observation(observation)
+            return ObserveElasticEPAllocationReqOutput(
+                accepted=True,
+                message="Allocation membership observation retained.",
+                observation_key=key,
+            )
+        except (RuntimeError, ValueError, IndexError) as exc:
+            return ObserveElasticEPAllocationReqOutput(
+                accepted=False,
+                message=str(exc),
+            )
+
+    def handle_recover_elastic_ep_allocation(
+        self, recv_req: RecoverElasticEPAllocationReqInput
+    ) -> RecoverElasticEPAllocationReqOutput:
+        """Prepare or authorize one range recovery on a live survivor."""
+        from sglang.srt.elastic_ep.allocation_recovery import (
+            AllocationRecoveryOperation,
+            RecoveryPhase,
+            RecoveryRange,
+        )
+        from sglang.srt.elastic_ep.allocation_recovery_store import (
+            get_recovery_state,
+            persist_recovery_state,
+            register_recovery_operation,
+        )
+        from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+        from sglang.srt.elastic_ep.runtime_topology import (
+            get_membership_observation,
+            get_runtime_topology,
+        )
+
+        responder_rank = get_parallel().dp_rank
+        if responder_rank is None:
+            responder_rank = 0
+
+        def output(
+            success: bool,
+            message: str,
+            *,
+            conflict: bool = False,
+            phase: str = "idle",
+            terminal: bool = False,
+        ) -> RecoverElasticEPAllocationReqOutput:
+            return RecoverElasticEPAllocationReqOutput(
+                success=success,
+                message=message,
+                conflict=conflict,
+                operation_id=recv_req.operation_id,
+                responder_rank=responder_rank,
+                recovery_phase=phase,
+                terminal=terminal,
+            )
+
+        try:
+            if recv_req.stage not in ("prepare", "authorize"):
+                raise ValueError(
+                    f"Unknown allocation recovery stage {recv_req.stage!r}."
+                )
+            rank_range = RecoveryRange(
+                recv_req.rank_offset,
+                recv_req.rank_count,
+            )
+            operation = AllocationRecoveryOperation(
+                runtime_instance_id=recv_req.runtime_instance_id,
+                operation_id=recv_req.operation_id,
+                allocation_id=recv_req.allocation_id,
+                failed_allocation_incarnation=(recv_req.failed_allocation_incarnation),
+                replacement_allocation_incarnation=(
+                    recv_req.replacement_allocation_incarnation
+                ),
+                topology_generation=recv_req.topology_generation,
+                rank_range=rank_range,
+            )
+            topology = get_runtime_topology()
+            if topology is None:
+                raise RuntimeError(
+                    "Elastic EP runtime topology has not been published."
+                )
+            observation = get_membership_observation(
+                runtime_instance_id=recv_req.runtime_instance_id,
+                topology_generation=recv_req.topology_generation,
+                allocation_id=recv_req.allocation_id,
+                rank_range=rank_range,
+            )
+            if observation is None:
+                raise RuntimeError(
+                    "No fenced membership observation exists for this allocation."
+                )
+            elastic_state = ElasticEPStateManager.instance()
+            if elastic_state is None or elastic_state.active_ranks_cpu is None:
+                raise RuntimeError("Elastic EP active-rank state is unavailable.")
+            active = [bool(value) for value in elastic_state.active_ranks_cpu.tolist()]
+            unavailable = {rank for rank in rank_range.ranks if not active[rank]}
+            local_survivors = {
+                rank
+                for rank, is_active in enumerate(active)
+                if is_active and rank not in rank_range.ranks
+            }
+            requested_survivors = set(recv_req.survivor_ranks)
+            if requested_survivors != local_survivors:
+                raise RuntimeError(
+                    "Recovery survivor set differs from this scheduler's frozen "
+                    f"membership (requested={sorted(requested_survivors)}, "
+                    f"local={sorted(local_survivors)})."
+                )
+            if responder_rank not in local_survivors:
+                raise RuntimeError(
+                    "A non-survivor scheduler cannot acknowledge recovery."
+                )
+
+            context = observation.admission_context(
+                topology,
+                unavailable_ranks=unavailable,
+            )
+            state = register_recovery_operation(operation, context)
+            if recv_req.stage == "prepare":
+                return output(
+                    True,
+                    "Recovery descriptor prepared by survivor.",
+                    phase=state.phase.value,
+                    terminal=state.is_terminal,
+                )
+
+            if state.phase is RecoveryPhase.OBSERVED_UNAVAILABLE:
+                state.authorize(
+                    survivor_ranks=requested_survivors,
+                    accepted_survivors=requested_survivors,
+                )
+                state = persist_recovery_state(state)
+            elif (
+                state.phase is not RecoveryPhase.AUTHORIZED
+                or state.survivor_ranks != frozenset(requested_survivors)
+            ):
+                raise RuntimeError(
+                    "Recovery operation is not reconcilable at authorization."
+                )
+            elastic_state.recovery_operation_id = recv_req.operation_id
+            return output(
+                True,
+                "Recovery authorized by the complete survivor set.",
+                phase=state.phase.value,
+                terminal=state.is_terminal,
+            )
+        except (RuntimeError, ValueError, IndexError) as exc:
+            retained = get_recovery_state(
+                recv_req.runtime_instance_id,
+                recv_req.operation_id,
+            )
+            return output(
+                False,
+                str(exc),
+                conflict=True,
+                phase=(retained.phase.value if retained is not None else "idle"),
+                terminal=retained.is_terminal if retained is not None else True,
+            )
 
     def handle_scale_elastic_ep(
         self, recv_req: ScaleElasticEPReqInput

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from typing import Callable, Generic, List, Optional, TypeVar
+from typing import Callable, Collection, Generic, List, Optional, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -39,13 +39,20 @@ class FanOutCommunicator(Generic[T]):
         # DP rank of each reply, None when the sender did not stamp one.
         self._result_senders: Optional[List[Optional[int]]] = None
         self._result_fan_out: Optional[int] = None
+        # When set for one call, completion is defined by this exact sender set
+        # rather than a reply count. Elastic recovery needs this for a non-tail
+        # hole: rank identities above the hole must not be mistaken for missing
+        # lower-prefix ranks.
+        self._result_expected_senders: Optional[frozenset[int]] = None
         # Replies from DP ranks at or above this are from retired ranks.
         self._live_senders: Optional[int] = None
         self._queueing_lock = asyncio.Lock()
 
         assert mode in ["queueing", "watching"]
 
-    async def queueing_call(self, obj: T):
+    async def queueing_call(
+        self, obj: T, *, expected_senders: Optional[Collection[int]] = None
+    ):
         # asyncio.Lock is FIFO-fair: a new caller cannot acquire while earlier
         # callers are still waiting, so requests are strictly serialized in
         # arrival order. It also releases on exception/cancellation, so a
@@ -57,8 +64,22 @@ class FanOutCommunicator(Generic[T]):
             self._result_event = asyncio.Event()
             self._result_values = []
             self._result_senders = []
-            self._result_fan_out = self._fan_out
-            requested = self._fan_out
+            self._result_expected_senders = (
+                frozenset(expected_senders) if expected_senders is not None else None
+            )
+            if self._result_expected_senders is not None and not all(
+                isinstance(sender, int) and sender >= 0
+                for sender in self._result_expected_senders
+            ):
+                raise ValueError(
+                    "Expected communicator senders must be non-negative integers."
+                )
+            self._result_fan_out = (
+                len(self._result_expected_senders)
+                if self._result_expected_senders is not None
+                else self._fan_out
+            )
+            requested = self._result_fan_out
             try:
                 await self._result_event.wait()
                 # Snapshot: a straggler absorbed below must not reach the caller.
@@ -73,8 +94,13 @@ class FanOutCommunicator(Generic[T]):
             finally:
                 self._result_event = self._result_values = None
                 self._result_senders = self._result_fan_out = None
+                self._result_expected_senders = None
 
-    async def watching_call(self, obj):
+    async def watching_call(self, obj, *, expected_senders=None):
+        if expected_senders is not None:
+            raise ValueError(
+                "Exact sender selection is only supported in queueing mode."
+            )
         if self._result_event is None:
             assert self._result_values is None
             self._result_values = []
@@ -97,11 +123,11 @@ class FanOutCommunicator(Generic[T]):
             self._result_senders = self._result_fan_out = None
         return result_values
 
-    async def __call__(self, obj):
+    async def __call__(self, obj, *, expected_senders=None):
         if self._mode == "queueing":
-            return await self.queueing_call(obj)
+            return await self.queueing_call(obj, expected_senders=expected_senders)
         else:
-            return await self.watching_call(obj)
+            return await self.watching_call(obj, expected_senders=expected_senders)
 
     def set_fan_out(self, fan_out: int, live_senders: Optional[int] = None):
         # Shrink mid-call: lower in-flight expected replies (retirees already exited).
@@ -139,6 +165,17 @@ class FanOutCommunicator(Generic[T]):
         ):
             logger.debug("Dropping a reply from retired DP rank %d", sender)
             return
+        if self._result_expected_senders is not None:
+            if sender not in self._result_expected_senders:
+                logger.debug(
+                    "Dropping communicator reply from unexpected sender %s", sender
+                )
+                return
+            if sender in self._result_senders:
+                logger.debug(
+                    "Dropping duplicate communicator reply from sender %d", sender
+                )
+                return
         self._result_values.append(recv_obj)
         self._result_senders.append(sender)
         # >=, not ==: set_fan_out can lower the target below what already arrived.

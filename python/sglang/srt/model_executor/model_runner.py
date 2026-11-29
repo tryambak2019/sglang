@@ -604,6 +604,53 @@ class ModelRunner:
         parallel = get_parallel()
         offset = parallel.ep_join_rank_offset
         width = offset + parallel.tp_size
+        recovery_state = None
+        if not is_scale:
+            from sglang.srt.elastic_ep.allocation_recovery import (
+                RecoveryPhase,
+                RecoveryRange,
+            )
+            from sglang.srt.elastic_ep.allocation_recovery_store import (
+                get_recovery_state_for_replacement,
+            )
+            from sglang.srt.elastic_ep.runtime_topology import get_runtime_topology
+
+            topology = get_runtime_topology()
+            if topology is None:
+                raise RuntimeError(
+                    "Elastic EP replacement cannot observe runtime topology."
+                )
+            allocation_id = parallel.elastic_ep_allocation_id
+            incarnation = parallel.elastic_ep_allocation_incarnation
+            if allocation_id is None or incarnation is None:
+                raise RuntimeError(
+                    "Elastic EP replacement requires allocation identity and a "
+                    "fresh allocation incarnation."
+                )
+            recovery_state = get_recovery_state_for_replacement(
+                runtime_instance_id=topology.runtime_instance_id,
+                topology_generation=topology.topology_generation,
+                rank_range=RecoveryRange(offset, parallel.tp_size),
+                allocation_id=allocation_id,
+                replacement_allocation_incarnation=incarnation,
+            )
+            rejoinable_phases = {
+                RecoveryPhase.AUTHORIZED,
+                RecoveryPhase.REPLACEMENT_ADMITTED,
+                RecoveryPhase.MEMBERSHIP_COMMITTED,
+                RecoveryPhase.WARMING_UP,
+            }
+            if recovery_state is None or recovery_state.phase not in rejoinable_phases:
+                raise RuntimeError(
+                    "Elastic EP replacement is not authorized for this exact range "
+                    "and allocation incarnation, or its recovery is already terminal."
+                )
+            ElasticEPStateManager.instance().recovery_operation_id = (
+                recovery_state.operation.operation_id
+            )
+            # Fixed-slot recovery preserves the committed world width even for a
+            # non-tail allocation. The join range end is not the serving width.
+            width = topology.effective_ep_size
         # Ahead of the announce below, which is what lets survivors write our inbox.
         clear_expert_map_inbox(parallel.tp_rank + offset)
         # Before the announce, so every epoch minted for this grow sits above our floor;
@@ -617,6 +664,20 @@ class ModelRunner:
             get_context().override("elastic_ep.scale_join", ep_size=width)
         else:
             join_process_groups()
+            from sglang.srt.elastic_ep.allocation_recovery_store import (
+                advance_recovery_from_acknowledgements,
+                record_recovery_acknowledgement,
+            )
+
+            record_recovery_acknowledgement(
+                recovery_state,
+                stage="replacement_admitted",
+                rank=parallel.tp_rank + offset,
+            )
+            advance_recovery_from_acknowledgements(
+                recovery_state.operation.runtime_instance_id,
+                recovery_state.operation.operation_id,
+            )
 
         global_ep_rank = parallel.tp_rank + offset
         # What our weights were loaded against; the broadcast overwrites it in place.
@@ -652,6 +713,11 @@ class ModelRunner:
         # Recover seeds over TCPStore: partial-recover retirees may have left WORLD.
         if not is_scale:
             sync_random_seed_via_store(is_source=False)
+        if not is_scale:
+            # Fixed-slot readiness is owned by the retained recovery FSM. The
+            # suffix-grow barrier is sized from a width transition and is invalid
+            # for a non-tail hole whose committed width never changed.
+            return
         if not self._joiner_ready_is_deferred():
             self._finish_joiner_ready(width)
 
@@ -2793,9 +2859,51 @@ class ModelRunner:
         )
         self._reinit_expert_distribution_recorder()
         ElasticEPStateManager.instance().reset()
+        elastic_state = ElasticEPStateManager.instance()
+        if (
+            elastic_state.runtime_instance_id is not None
+            and elastic_state.recovery_operation_id is not None
+        ):
+            from sglang.srt.elastic_ep.allocation_recovery_store import (
+                advance_recovery_from_acknowledgements,
+                get_recovery_state,
+                record_recovery_acknowledgement,
+            )
+
+            recovery_state = get_recovery_state(
+                elastic_state.runtime_instance_id,
+                elastic_state.recovery_operation_id,
+            )
+            if recovery_state is not None:
+                record_recovery_acknowledgement(
+                    recovery_state,
+                    stage="membership_committed",
+                    rank=self._elastic_global_rank(),
+                )
+                advance_recovery_from_acknowledgements(
+                    elastic_state.runtime_instance_id,
+                    elastic_state.recovery_operation_id,
+                )
+        if self._elastic_global_rank() == 0:
+            sync_random_seed_via_store(is_source=True)
         reset_barriers_after_failure()
         # Every survivor, verbatim: test_elastic_recover.py counts one per survivor.
         logger.info("[Elastic EP] recover ranks %s done", ranks_to_recover)
+
+    def run_elastic_recovery_warmup(self) -> None:
+        """Execute one decode-shaped internal forward on the committed cohort."""
+        runner = self.eager_runner
+        num_tokens_per_req = self.decode_num_tokens_per_req()
+        buffers = runner._alloc_dummy_decode_buffers(
+            1,
+            num_tokens_per_req=num_tokens_per_req,
+        )
+        with torch.inference_mode(), runner.model_context():
+            runner._dummy_run(
+                1,
+                buffers=buffers,
+            )
+        current_platform.synchronize()
 
     def maybe_retire_ep_ranks(self, is_idle: Optional[Callable] = None) -> None:
         """Advance a Mooncake-native scale-down one step, from tick_elastic_scale only so
