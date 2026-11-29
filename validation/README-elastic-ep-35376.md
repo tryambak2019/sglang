@@ -34,6 +34,10 @@ manual `workflow_dispatch` entry points. The branch-local **Publish Elastic EP
 35376 validation chain** push workflow invokes the same two reusable stages
 with the probe-approved digest. A failed downstream job can be rerun from its
 published foundation checkpoint; it does not require another base-image probe.
+After the first foundation was published, **Publish Elastic EP 35376 candidate
+overlays** was pinned to its runnable digest. Candidate source, test, or overlay
+changes now invoke only that workflow. A foundation rebuild is an explicit
+operation, triggered by changing `validation/rebuild-elastic-ep-35376-foundation`.
 
 Never use a tag as validation evidence. Copy the runnable AMD64 digest printed
 in the workflow summary.

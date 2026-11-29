@@ -82,6 +82,11 @@ COPY validation/probe_elastic_ep_35376.py /usr/local/bin/probe-elastic-ep-35376
 COPY validation/inject_partial_gpu_rank_failure.py /usr/local/bin/inject-partial-gpu-rank-failure
 
 RUN set -eux; \
+    treecore_dir=/opt/candidate-source/python/sglang/srt/mem_cache/rust_tree_core; \
+    treecore_ext="$(find /sgl-workspace/sglang/python/sglang/srt/mem_cache/rust_tree_core \
+      -maxdepth 1 -type f -name 'mem_cache*.so' -print -quit)"; \
+    test -n "${treecore_ext}"; \
+    cp "${treecore_ext}" "${treecore_dir}/"; \
     chmod 0755 /usr/local/bin/inject-partial-gpu-rank-failure; \
     test "$(cat /opt/candidate-source/.candidate-head)" = "${CANDIDATE_COMMIT}"; \
     test "$(cat /opt/candidate-source/.candidate-milestone)" = "${CANDIDATE_MILESTONE}"; \

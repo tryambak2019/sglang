@@ -5,12 +5,7 @@ on:
     branches:
       - validation/elastic-ep-allocation-replacement
     paths:
-      - .github/workflows/publish-elastic-ep-35376-chain.yml
-      - .github/workflows/build-elastic-ep-35376-foundation.yml
-      - .github/workflows/build-elastic-ep-35376-candidate.yml
-      - validation/elastic-ep-35376.Dockerfile
-      - validation/elastic-ep-35376-inputs.env
-      - validation/probe_elastic_ep_35376.py
+      - validation/rebuild-elastic-ep-35376-foundation
 
 permissions:
   contents: read
