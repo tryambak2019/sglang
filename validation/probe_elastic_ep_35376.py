@@ -26,9 +26,20 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--expected-candidate", default="")
     parser.add_argument("--expected-milestone", choices=("", "m1", "m2"), default="")
+    parser.add_argument(
+        "--allow-no-gpu",
+        action="store_true",
+        help=(
+            "defer the mooncake.pg CUDA import only when CUDA is unavailable; "
+            "the Kubernetes preflight must omit this flag"
+        ),
+    )
     args = parser.parse_args()
 
     failures: list[str] = []
+    deferred_checks: list[str] = []
+    cuda_available = False
+    mooncake_pg_valid = False
     report: dict[str, object] = {
         "schema_version": 1,
         "platform": platform.platform(),
@@ -45,6 +56,7 @@ def main() -> None:
                 "cuda_available": torch.cuda.is_available(),
             }
         )
+        cuda_available = torch.cuda.is_available()
     except Exception as exc:  # noqa: BLE001
         failures.append(f"torch import failed: {type(exc).__name__}: {exc}")
 
@@ -60,6 +72,8 @@ def main() -> None:
         missing = [name for name in required if not hasattr(mooncake_pg, name)]
         if missing:
             failures.append(f"mooncake.pg is missing APIs: {missing}")
+        else:
+            mooncake_pg_valid = True
         report["mooncake_pg_apis"] = {
             name: hasattr(mooncake_pg, name) for name in required
         }
@@ -67,7 +81,16 @@ def main() -> None:
             "mooncake-transfer-engine-cuda13", "mooncake-transfer-engine"
         )
     except Exception as exc:  # noqa: BLE001
-        failures.append(f"mooncake.pg import failed: {type(exc).__name__}: {exc}")
+        detail = f"mooncake.pg import failed: {type(exc).__name__}: {exc}"
+        no_gpu_jit = (
+            args.allow_no_gpu
+            and not cuda_available
+            and "without a visible CUDA device" in str(exc)
+        )
+        if no_gpu_jit:
+            deferred_checks.append(detail)
+        else:
+            failures.append(detail)
 
     for module in (
         "sglang.srt.elastic_ep.elastic_ep",
@@ -116,6 +139,14 @@ def main() -> None:
             "base_image_digest": os.getenv("SGLANG_35376_BASE_IMAGE_DIGEST", ""),
             "mooncake_build_commit": os.getenv("MOONCAKE_BUILD_COMMIT", ""),
             "compatible": not failures,
+            "gpu_runtime_validation": (
+                "passed"
+                if mooncake_pg_valid
+                else "deferred-no-gpu"
+                if deferred_checks
+                else "failed"
+            ),
+            "deferred_checks": deferred_checks,
             "failures": failures,
         }
     )

@@ -17,7 +17,10 @@ contains M1 and is used for the combined conformance campaign.
 
 1. Run **Probe Elastic EP 35376 foundation compatibility** with the desired
    official SGLang image. It resolves a mutable input tag to an immutable digest
-   and uploads `foundation-input.json`.
+   and uploads `foundation-input.json`. Because hosted GitHub runners have no
+   GPU, the probe may report `gpu_runtime_validation=deferred-no-gpu`; this is a
+   static pass, not runtime proof. The Kubernetes pod preflight repeats the
+   probe without the deferral flag and must import `mooncake.pg` on a real GPU.
 2. Run **Build Elastic EP 35376 foundation image** with the exact probe-approved
    image reference and digest. Its GHCR digest is the reusable binary/runtime
    checkpoint.

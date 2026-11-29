@@ -24,6 +24,7 @@ USER root
 COPY validation/probe_elastic_ep_35376.py /usr/local/bin/probe-elastic-ep-35376
 RUN chmod 0755 /usr/local/bin/probe-elastic-ep-35376 && \
     python /usr/local/bin/probe-elastic-ep-35376 \
+      --allow-no-gpu \
       --output /opt/elastic-ep-35376-foundation-probe.json
 
 # Candidate source acquisition is intentionally downstream of the reusable
@@ -86,6 +87,7 @@ RUN set -eux; \
     test "$(cat /opt/candidate-source/.candidate-milestone)" = "${CANDIDATE_MILESTONE}"; \
     python -c 'import pathlib, sglang; p=pathlib.Path(sglang.__file__).resolve(); root=pathlib.Path("/opt/candidate-source/python").resolve(); assert root in p.parents, p; print(p)'; \
     python /usr/local/bin/probe-elastic-ep-35376 \
+      --allow-no-gpu \
       --expected-candidate "${CANDIDATE_COMMIT}" \
       --expected-milestone "${CANDIDATE_MILESTONE}" \
       --output /opt/elastic-ep-35376-candidate-probe.json; \

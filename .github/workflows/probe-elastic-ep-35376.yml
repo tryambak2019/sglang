@@ -48,24 +48,30 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Run fail-closed compatibility probe
-        env:
-          RESOLVED_IMAGE: ${{ steps.image.outputs.image }}
-        run: |
-          set -euo pipefail
-          mkdir -p evidence
-          docker run --rm \
-            --entrypoint python \
-            -v "$PWD/validation/probe_elastic_ep_35376.py:/tmp/probe.py:ro" \
-            -v "$PWD/evidence:/evidence" \
-            "$RESOLVED_IMAGE" \
-            /tmp/probe.py --output /evidence/compatibility.json
-
-      - name: Record resumable input manifest
+        id: probe
+        continue-on-error: true
         env:
           RESOLVED_IMAGE: ${{ steps.image.outputs.image }}
           RESOLVED_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           set -euo pipefail
+          mkdir -p evidence
+          docker run --rm \
+            --entrypoint python \
+            -e "SGLANG_35376_BASE_IMAGE_DIGEST=$RESOLVED_DIGEST" \
+            -v "$PWD/validation/probe_elastic_ep_35376.py:/tmp/probe.py:ro" \
+            -v "$PWD/evidence:/evidence" \
+            "$RESOLVED_IMAGE" \
+            /tmp/probe.py --allow-no-gpu --output /evidence/compatibility.json
+
+      - name: Record resumable input manifest
+        if: always()
+        env:
+          RESOLVED_IMAGE: ${{ steps.image.outputs.image }}
+          RESOLVED_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -s evidence/compatibility.json
           jq -n \
             --arg base_image "$RESOLVED_IMAGE" \
             --arg base_digest "$RESOLVED_DIGEST" \
@@ -76,15 +82,27 @@ jobs:
           {
             echo '## Elastic EP #35376 foundation probe'
             echo
-            echo "Compatible base: \`$RESOLVED_IMAGE\`"
+            echo "Probed base: \`$RESOLVED_IMAGE\`"
             echo
-            echo 'Use this exact value as `base_image` for the foundation workflow.'
+            jq -r '"Static compatibility: `\(.compatible)`; GPU runtime validation: `\(.gpu_runtime_validation)`"' evidence/compatibility.json
+            echo
+            echo 'When static compatibility is true, use this exact value as `base_image` for the foundation workflow. The digest-pinned Kubernetes preflight performs the mandatory GPU runtime import.'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload compatibility evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: elastic-ep-35376-foundation-probe
           path: evidence/
           if-no-files-found: error
           retention-days: 30
+
+      - name: Enforce static compatibility gate
+        if: always()
+        env:
+          PROBE_OUTCOME: ${{ steps.probe.outcome }}
+        run: |
+          set -euo pipefail
+          test "$PROBE_OUTCOME" = success
+          jq -e '.compatible == true' evidence/compatibility.json >/dev/null
