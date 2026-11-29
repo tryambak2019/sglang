@@ -1,6 +1,21 @@
 name: Build Elastic EP 35376 candidate images
 
 on:
+  workflow_call:
+    inputs:
+      foundation_image:
+        description: Published foundation reference including @sha256
+        required: true
+        type: string
+      foundation_digest:
+        description: Exact foundation sha256 digest
+        required: true
+        type: string
+      candidate:
+        description: Candidate image(s) to publish
+        required: false
+        type: string
+        default: both
   workflow_dispatch:
     inputs:
       foundation_image:

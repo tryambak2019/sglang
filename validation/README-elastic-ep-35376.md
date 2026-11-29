@@ -29,6 +29,12 @@ contains M1 and is used for the combined conformance campaign.
    overlays. A Python-only candidate revision repeats only this stage.
 4. Run the Kubernetes campaign using the digest-pinned M2 image.
 
+Until these workflows land on the default branch, GitHub does not permit their
+manual `workflow_dispatch` entry points. The branch-local **Publish Elastic EP
+35376 validation chain** push workflow invokes the same two reusable stages
+with the probe-approved digest. A failed downstream job can be rerun from its
+published foundation checkpoint; it does not require another base-image probe.
+
 Never use a tag as validation evidence. Copy the runnable AMD64 digest printed
 in the workflow summary.
 

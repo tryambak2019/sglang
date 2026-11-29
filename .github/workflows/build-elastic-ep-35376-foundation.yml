@@ -1,6 +1,23 @@
 name: Build Elastic EP 35376 foundation image
 
 on:
+  workflow_call:
+    inputs:
+      base_image:
+        description: Probe-approved immutable base image including @sha256
+        required: true
+        type: string
+      base_digest:
+        description: Exact sha256 digest from the probe evidence
+        required: true
+        type: string
+    outputs:
+      foundation_image:
+        description: Runnable AMD64 foundation reference
+        value: ${{ jobs.build.outputs.foundation_image }}
+      foundation_digest:
+        description: Runnable AMD64 foundation digest
+        value: ${{ jobs.build.outputs.foundation_digest }}
   workflow_dispatch:
     inputs:
       base_image:
@@ -26,6 +43,9 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      foundation_image: ${{ steps.checkpoint.outputs.image }}
+      foundation_digest: ${{ steps.digest.outputs.digest }}
     steps:
       - name: Check out validation source
         uses: actions/checkout@v4
@@ -94,6 +114,7 @@ jobs:
           echo "digest=$amd64" >> "$GITHUB_OUTPUT"
 
       - name: Record foundation checkpoint
+        id: checkpoint
         env:
           BASE_IMAGE: ${{ inputs.base_image }}
           BASE_DIGEST: ${{ inputs.base_digest }}
@@ -111,6 +132,7 @@ jobs:
             --arg validation_revision "$GITHUB_SHA" \
             '{schema_version:1,base_image:$base_image,base_digest:$base_digest,foundation_image:$foundation_image,foundation_digest:$foundation_digest,index_digest:$index_digest,validation_revision:$validation_revision}' \
             > evidence/foundation.json
+          echo "image=${IMAGE_NAME}@${FOUNDATION_DIGEST}" >> "$GITHUB_OUTPUT"
           {
             echo '## Elastic EP #35376 foundation checkpoint'
             echo

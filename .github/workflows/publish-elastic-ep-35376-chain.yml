@@ -1,0 +1,37 @@
+name: Publish Elastic EP 35376 validation chain
+
+on:
+  push:
+    branches:
+      - validation/elastic-ep-allocation-replacement
+    paths:
+      - .github/workflows/publish-elastic-ep-35376-chain.yml
+      - .github/workflows/build-elastic-ep-35376-foundation.yml
+      - .github/workflows/build-elastic-ep-35376-candidate.yml
+      - validation/elastic-ep-35376.Dockerfile
+      - validation/elastic-ep-35376-inputs.env
+      - validation/probe_elastic_ep_35376.py
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: publish-elastic-ep-35376-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  foundation:
+    uses: ./.github/workflows/build-elastic-ep-35376-foundation.yml
+    with:
+      base_image: lmsysorg/sglang@sha256:7766c518239e2f992bbd8b80a482c7cc9d47efcf22df30ac8f0d66000f95c05e
+      base_digest: sha256:7766c518239e2f992bbd8b80a482c7cc9d47efcf22df30ac8f0d66000f95c05e
+
+  candidates:
+    needs: foundation
+    uses: ./.github/workflows/build-elastic-ep-35376-candidate.yml
+    with:
+      foundation_image: ${{ needs.foundation.outputs.foundation_image }}
+      foundation_digest: ${{ needs.foundation.outputs.foundation_digest }}
+      candidate: both
