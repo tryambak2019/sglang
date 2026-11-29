@@ -174,6 +174,34 @@ def publish_runtime_topology(topology: RuntimeTopology) -> None:
     store.set(_RUNTIME_TOPOLOGY_KEY, _topology_payload(topology))
 
 
+def initialize_runtime_topology(topology: RuntimeTopology) -> RuntimeTopology:
+    """Publish initial topology once and reconcile concurrent scheduler startup."""
+    topology.validate()
+    store = _get_global_tcp_store()
+    if store is None:
+        raise RuntimeError("Elastic EP requires the global TCPStore.")
+    payload = _topology_payload(topology)
+    if hasattr(store, "compare_set"):
+        stored = store.compare_set(_RUNTIME_TOPOLOGY_KEY, b"", payload)
+        retained = _decode_topology(stored)
+    else:
+        retained = _read_topology(store)
+        if retained is None:
+            store.set(_RUNTIME_TOPOLOGY_KEY, payload)
+            retained = topology
+    if (
+        retained.initial_ep_size != topology.initial_ep_size
+        or retained.allocation_width != topology.allocation_width
+        or retained.effective_ep_size != topology.effective_ep_size
+        or retained.max_committed_ep_size != topology.max_committed_ep_size
+        or retained.topology_generation != topology.topology_generation
+    ):
+        raise RuntimeError(
+            "Elastic EP schedulers observed conflicting initial runtime topology."
+        )
+    return retained
+
+
 def commit_runtime_topology(effective_ep_size: int) -> RuntimeTopology:
     topology = get_runtime_topology()
     if topology is None:

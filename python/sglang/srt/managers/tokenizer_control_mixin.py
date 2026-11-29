@@ -40,6 +40,7 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReqType,
     FlushCacheReqInput,
     FlushCacheReqOutput,
+    GetElasticEPRecoveryReqOutput,
     GetHiCacheL3LayoutReq,
     GetHiCacheL3LayoutReqOutput,
     GetInternalStateReq,
@@ -57,6 +58,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
+    ObserveElasticEPAllocationReqOutput,
     OpenSessionReqInput,
     PdRoleSwitchReqInput,
     PdRoleSwitchReqOutput,
@@ -65,6 +67,7 @@ from sglang.srt.managers.io_struct import (
     ProfileReq,
     ProfileReqOutput,
     ProfileReqType,
+    RecoverElasticEPAllocationReqOutput,
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     ReleaseUocrDocReqInput,
@@ -93,6 +96,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqOutput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+    WarmupElasticEPRecoveryReqOutput,
     unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
@@ -157,6 +161,10 @@ _COMMUNICATOR_SPECS = [
     ("update_lora_adapter", LoRAUpdateOutput),
     ("dumper_control", DumperControlReqOutput),
     ("scale_elastic_ep", ScaleElasticEPReqOutput),
+    ("observe_elastic_ep_allocation", ObserveElasticEPAllocationReqOutput),
+    ("recover_elastic_ep_allocation", RecoverElasticEPAllocationReqOutput),
+    ("get_elastic_ep_recovery", GetElasticEPRecoveryReqOutput),
+    ("warmup_elastic_ep_recovery", WarmupElasticEPRecoveryReqOutput),
     ("rpc", RpcReqOutput),
 ]
 

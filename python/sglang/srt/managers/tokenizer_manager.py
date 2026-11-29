@@ -110,11 +110,17 @@ from sglang.srt.managers.io_struct import (
     EncoderDispatchErrorReq,
     FreezeGCReq,
     GenerateReqInput,
+    GetElasticEPRecoveryReqInput,
+    GetElasticEPRecoveryReqOutput,
     HealthCheckOutput,
     LoadLoRAAdapterReqInput,
+    ObserveElasticEPAllocationReqInput,
+    ObserveElasticEPAllocationReqOutput,
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    RecoverElasticEPAllocationReqInput,
+    RecoverElasticEPAllocationReqOutput,
     RequestOutputStats,
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
@@ -125,6 +131,7 @@ from sglang.srt.managers.io_struct import (
     TokenizerWorkerRegistrationReq,
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromDiskReqOutput,
+    WarmupElasticEPRecoveryReqInput,
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
@@ -710,6 +717,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Orchestrator view: id of the in-flight scale and the slots it freed.
         self.elastic_operation_id = None
         self.elastic_retired_ranks: List[int] = []
+        self.elastic_active_rank_status: List[bool] = [
+            True for _ in range(self.elastic_worker_count)
+        ]
         # Staged grow: targets still owed, caller's start width (stage 2 can shrink).
         self.elastic_pending_stages: List[int] = []
         self.elastic_staged_from: Optional[int] = None
@@ -969,6 +979,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._elastic_shrink_pause_event.set()
         self._elastic_shrink_retiring: set[int] = set()
         self._elastic_scale_lock = asyncio.Lock()
+        self._elastic_recovery_lock = asyncio.Lock()
+        self._elastic_recovery_pause_event = asyncio.Event()
+        self._elastic_recovery_pause_event.set()
+        self._elastic_recovery_tasks: Set[asyncio.Task] = set()
+        self._elastic_recovery_task_by_operation: Dict[str, asyncio.Task] = {}
         # Strong refs to in-flight staged-grow tasks; asyncio only holds weak ones.
         self._elastic_stage_tasks: Set[asyncio.Task] = set()
 
@@ -1138,6 +1153,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 for state in request_states.values():
                     state.waiting_at_pause_gate = False
 
+            # A fixed-slot replacement is not routable until its correlated
+            # all-member internal forward reaches retained READY.
+            await self._elastic_recovery_pause_event.wait()
             await self._await_elastic_shrink_gate(obj)
             # Again: a shrink may have narrowed the width while this request waited.
             self._validate_routed_dp_rank(obj)
@@ -4333,7 +4351,326 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state.event.set()
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
+        self.elastic_active_rank_status = list(ranks.status)
         self._dispatch_to_scheduler(ranks)
+
+    async def observe_elastic_ep_allocation(
+        self, obj: ObserveElasticEPAllocationReqInput
+    ) -> ObserveElasticEPAllocationReqOutput:
+        """Publish a fenced unavailable-range fact on every exact survivor."""
+        async with self._elastic_recovery_lock:
+            target = set(range(obj.rank_offset, obj.rank_offset + obj.rank_count))
+            if (
+                self.attn_replica_size != 1
+                or not target
+                or min(target) <= 0
+                or max(target) >= len(self.elastic_active_rank_status)
+            ):
+                return ObserveElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message=(
+                        "Membership observation requires a valid non-primary "
+                        "attention-TP1 allocation range."
+                    ),
+                )
+            live_target = sorted(
+                rank for rank in target if self.elastic_active_rank_status[rank]
+            )
+            if live_target:
+                return ObserveElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message=(
+                        "Membership observation says unavailable but ranks "
+                        f"{live_target} are still active."
+                    ),
+                )
+            survivors = {
+                rank
+                for rank, active in enumerate(self.elastic_active_rank_status)
+                if active and rank not in target
+            }
+            if 0 not in survivors:
+                return ObserveElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message="Membership observation requires a live primary rank.",
+                )
+            # Stop admitting user work before the durable observation is fanned
+            # out. In-flight requests retain their existing explicit completion or
+            # abort outcome; no request is silently re-enqueued across generations.
+            self._elastic_recovery_pause_event.clear()
+            self.auto_create_handle_loop()
+            try:
+                replies = await asyncio.wait_for(
+                    self.observe_elastic_ep_allocation_communicator(
+                        obj, expected_senders=survivors
+                    ),
+                    timeout=self.server_args.elastic_ep_scale_timeout,
+                )
+            except TimeoutError:
+                return ObserveElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message=(
+                        "Timed out waiting for every survivor to retain the "
+                        "membership observation."
+                    ),
+                )
+            rejected = next((reply for reply in replies if not reply.accepted), None)
+            return rejected if rejected is not None else replies[0]
+
+    async def recover_elastic_ep_allocation(
+        self, obj: RecoverElasticEPAllocationReqInput
+    ) -> RecoverElasticEPAllocationReqOutput:
+        """Run prepare/authorize consensus across the exact live survivor set."""
+        async with self._elastic_recovery_lock:
+            if self.attn_replica_size != 1:
+                return RecoverElasticEPAllocationReqOutput(
+                    success=False,
+                    message="Allocation recovery currently requires attention TP1.",
+                    operation_id=obj.operation_id,
+                    terminal=True,
+                )
+            target = set(range(obj.rank_offset, obj.rank_offset + obj.rank_count))
+            if not target or min(target) <= 0:
+                return RecoverElasticEPAllocationReqOutput(
+                    success=False,
+                    message="Recovery must target a non-primary, non-empty range.",
+                    operation_id=obj.operation_id,
+                    terminal=True,
+                )
+            if max(target) >= len(self.elastic_active_rank_status):
+                return RecoverElasticEPAllocationReqOutput(
+                    success=False,
+                    message="Recovery range is outside the observed rank capacity.",
+                    operation_id=obj.operation_id,
+                    terminal=True,
+                )
+            live_target = sorted(
+                rank for rank in target if self.elastic_active_rank_status[rank]
+            )
+            if live_target:
+                return RecoverElasticEPAllocationReqOutput(
+                    success=False,
+                    message=(
+                        "Milestone 1 requires the complete allocation unavailable; "
+                        f"ranks {live_target} are still live."
+                    ),
+                    operation_id=obj.operation_id,
+                    terminal=True,
+                )
+            survivors = {
+                rank
+                for rank, active in enumerate(self.elastic_active_rank_status)
+                if active and rank not in target
+            }
+            if 0 not in survivors:
+                return RecoverElasticEPAllocationReqOutput(
+                    success=False,
+                    message="Recovery requires the primary/control rank to survive.",
+                    operation_id=obj.operation_id,
+                    terminal=True,
+                )
+
+            self.auto_create_handle_loop()
+            timeout = self.server_args.elastic_ep_scale_timeout
+
+            def staged_request(stage: str) -> RecoverElasticEPAllocationReqInput:
+                return RecoverElasticEPAllocationReqInput(
+                    runtime_instance_id=obj.runtime_instance_id,
+                    operation_id=obj.operation_id,
+                    allocation_id=obj.allocation_id,
+                    failed_allocation_incarnation=(obj.failed_allocation_incarnation),
+                    replacement_allocation_incarnation=(
+                        obj.replacement_allocation_incarnation
+                    ),
+                    topology_generation=obj.topology_generation,
+                    rank_offset=obj.rank_offset,
+                    rank_count=obj.rank_count,
+                    stage=stage,
+                    survivor_ranks=sorted(survivors),
+                )
+
+            prepare = staged_request("prepare")
+            try:
+                prepared = await asyncio.wait_for(
+                    self.recover_elastic_ep_allocation_communicator(
+                        prepare, expected_senders=survivors
+                    ),
+                    timeout=timeout,
+                )
+            except TimeoutError:
+                return RecoverElasticEPAllocationReqOutput(
+                    success=False,
+                    message="Timed out waiting for exact recovery survivor consensus.",
+                    operation_id=obj.operation_id,
+                    recovery_phase="observed_unavailable",
+                    terminal=False,
+                )
+            rejected = next((reply for reply in prepared if not reply.success), None)
+            if rejected is not None:
+                return rejected
+
+            authorize = staged_request("authorize")
+            try:
+                authorized = await asyncio.wait_for(
+                    self.recover_elastic_ep_allocation_communicator(
+                        authorize, expected_senders=survivors
+                    ),
+                    timeout=timeout,
+                )
+            except TimeoutError:
+                return RecoverElasticEPAllocationReqOutput(
+                    success=False,
+                    message=(
+                        "Recovery preparation succeeded but authorization "
+                        "acknowledgements timed out; retry the same operation ID."
+                    ),
+                    operation_id=obj.operation_id,
+                    recovery_phase="observed_unavailable",
+                    terminal=False,
+                )
+            rejected = next((reply for reply in authorized if not reply.success), None)
+            if rejected is not None:
+                return rejected
+            self._elastic_recovery_pause_event.clear()
+            task = self._elastic_recovery_task_by_operation.get(obj.operation_id)
+            if task is None or task.done():
+                task = asyncio.create_task(
+                    self._drive_elastic_recovery_warmup(
+                        runtime_instance_id=obj.runtime_instance_id,
+                        operation_id=obj.operation_id,
+                        target_ranks=target,
+                    )
+                )
+                self._elastic_recovery_tasks.add(task)
+                self._elastic_recovery_task_by_operation[obj.operation_id] = task
+                task.add_done_callback(self._elastic_recovery_tasks.discard)
+            return authorized[0]
+
+    async def _drive_elastic_recovery_warmup(
+        self,
+        *,
+        runtime_instance_id: str,
+        operation_id: str,
+        target_ranks: set[int],
+    ) -> None:
+        deadline = time.monotonic() + self.server_args.elastic_ep_scale_timeout
+        correlation_id = f"{operation_id}:internal-forward"
+        try:
+            while time.monotonic() < deadline:
+                status = await self.get_elastic_ep_recovery(
+                    GetElasticEPRecoveryReqInput(
+                        runtime_instance_id=runtime_instance_id,
+                        operation_id=operation_id,
+                    )
+                )
+                if status.terminal:
+                    if status.recovery_phase == "ready":
+                        self._elastic_recovery_pause_event.set()
+                    return
+                target_active = all(
+                    rank < len(self.elastic_active_rank_status)
+                    and self.elastic_active_rank_status[rank]
+                    for rank in target_ranks
+                )
+                if status.recovery_phase == "membership_committed" and target_active:
+                    live_ranks = {
+                        rank
+                        for rank, active in enumerate(self.elastic_active_rank_status)
+                        if active
+                    }
+                    replies = await asyncio.wait_for(
+                        self.warmup_elastic_ep_recovery_communicator(
+                            WarmupElasticEPRecoveryReqInput(
+                                runtime_instance_id=runtime_instance_id,
+                                operation_id=operation_id,
+                                correlation_id=correlation_id,
+                            ),
+                            expected_senders=live_ranks,
+                        ),
+                        timeout=max(0.1, deadline - time.monotonic()),
+                    )
+                    failed = next(
+                        (reply for reply in replies if not reply.success), None
+                    )
+                    if failed is not None:
+                        self.elastic_last_error = failed.message
+                        return
+                    final = await self.get_elastic_ep_recovery(
+                        GetElasticEPRecoveryReqInput(
+                            runtime_instance_id=runtime_instance_id,
+                            operation_id=operation_id,
+                        )
+                    )
+                    if final.recovery_phase == "ready":
+                        self._elastic_recovery_pause_event.set()
+                    return
+                await asyncio.sleep(0.1)
+            self.elastic_last_error = (
+                f"Recovery operation {operation_id} timed out before internal warmup."
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.elastic_last_error = (
+                f"Recovery operation {operation_id} warmup failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            logger.exception("[Elastic EP] %s", self.elastic_last_error)
+
+    async def get_elastic_ep_recovery(
+        self, obj: GetElasticEPRecoveryReqInput
+    ) -> GetElasticEPRecoveryReqOutput:
+        """Reconstruct retained recovery status from the live survivor cohort."""
+        survivors = {
+            rank
+            for rank, active in enumerate(self.elastic_active_rank_status)
+            if active
+        }
+        if not survivors:
+            return GetElasticEPRecoveryReqOutput(
+                found=False,
+                operation_id=obj.operation_id,
+                last_error="No live Elastic EP survivor can answer status.",
+            )
+        self.auto_create_handle_loop()
+        try:
+            replies = await asyncio.wait_for(
+                self.get_elastic_ep_recovery_communicator(
+                    obj, expected_senders=survivors
+                ),
+                timeout=self.server_args.elastic_ep_scale_timeout,
+            )
+        except TimeoutError:
+            return GetElasticEPRecoveryReqOutput(
+                found=False,
+                operation_id=obj.operation_id,
+                last_error="Timed out reconstructing retained recovery status.",
+            )
+        first = replies[0]
+        inconsistent = next(
+            (
+                reply
+                for reply in replies[1:]
+                if (
+                    reply.found,
+                    reply.recovery_phase,
+                    reply.terminal,
+                    reply.last_error,
+                )
+                != (
+                    first.found,
+                    first.recovery_phase,
+                    first.terminal,
+                    first.last_error,
+                )
+            ),
+            None,
+        )
+        if inconsistent is not None:
+            return GetElasticEPRecoveryReqOutput(
+                found=False,
+                operation_id=obj.operation_id,
+                last_error="Survivors returned inconsistent retained recovery state.",
+            )
+        return first
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
         if not msg.success:
@@ -4345,6 +4682,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             old_worker_count = self.elastic_worker_count
             # Retirees may exit before a shrink fails; never fan out to departed ranks.
             if msg.effective_ep_size and msg.effective_ep_size != self._elastic_ep_size:
+                from sglang.srt.elastic_ep.runtime_topology import (
+                    commit_runtime_topology,
+                )
+
+                # #33111 has already committed the surviving membership before
+                # reporting this partial failure. Keep the retained generation
+                # aligned with the width the control plane now routes.
+                commit_runtime_topology(msg.effective_ep_size)
                 logger.warning(
                     "[Elastic EP] scale failed after ranks departed; narrowing "
                     "control fan-out %d -> %d",
@@ -4373,6 +4718,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._open_elastic_shrink_gate()
             return
 
+        from sglang.srt.elastic_ep.runtime_topology import commit_runtime_topology
+
+        # ElasticScaleUpdateReq is emitted only after the merged scale FSM commits
+        # membership and crosses its ready barrier. It is therefore the existing
+        # single control-plane authority for advancing retained topology too.
+        commit_runtime_topology(msg.effective_ep_size)
         self._dispatch_to_scheduler(msg)
         self.elastic_worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size
@@ -4417,7 +4768,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.elastic_pending_ep_size is None
             and self.elastic_scale_phase != "warming_up"
         )
-        return {
+        from sglang.srt.elastic_ep.runtime_topology import get_runtime_topology
+
+        topology = get_runtime_topology()
+        state = {
             "is_scaling_elastic_ep": not settled,
             "effective_ep_size": self._elastic_ep_size,
             "pending_ep_size": self.elastic_pending_ep_size,
@@ -4431,7 +4785,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if settled and self.elastic_scale_phase == "serving_shrunk"
                 else []
             ),
+            "recovery_capabilities": {
+                "allocation_range_recovery": True,
+                "partial_allocation_retirement": False,
+                "non_tail_selected_retirement": False,
+                "supported_attention_tp_sizes": [1],
+                "supported_backends": ["mooncake"],
+            },
         }
+        if topology is not None:
+            state.update(
+                {
+                    "runtime_instance_id": topology.runtime_instance_id,
+                    "topology_generation": topology.topology_generation,
+                    "allocation_width": topology.allocation_width,
+                    "effective_ep_size": topology.effective_ep_size,
+                    "max_committed_ep_size": topology.max_committed_ep_size,
+                }
+            )
+        return state
 
     def _elastic_launch_ep(self) -> int:
         return get_parallel().elastic_ep_initial_size or get_parallel().tp_size

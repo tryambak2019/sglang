@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence, Union
 
@@ -149,6 +150,8 @@ class ElasticEPState:
     # True once mask flips are committed; blocks reset() from clobbering Mooncake state.
     mask_dirty: bool = False
     warmup_deadline: Optional[float] = None
+    runtime_instance_id: Optional[str] = None
+    recovery_operation_id: Optional[str] = None
 
     def is_active_equal_last(self) -> bool:
         return torch.equal(self.active_ranks, self.last_active_ranks)
@@ -224,10 +227,39 @@ class ElasticEPStateManager:
             inst.ep_join_rank_offset = get_parallel().ep_join_rank_offset
             if get_exec().moe.is_ep_joiner:
                 cls._init_joiner_state(inst)
+            else:
+                cls._initialize_runtime_topology(inst)
 
             cls._instance = inst
 
         return cls._instance
+
+    @classmethod
+    def _initialize_runtime_topology(cls, inst: ElasticEPState) -> None:
+        from sglang.srt.elastic_ep.runtime_topology import (
+            RuntimeTopology,
+            initialize_runtime_topology,
+        )
+
+        parallel = get_parallel()
+        allocation_width = parallel.elastic_ep_allocation_width
+        if allocation_width is None:
+            if parallel.tp_size % parallel.nnodes:
+                raise RuntimeError(
+                    "Elastic EP TP size must divide evenly across launch nodes to "
+                    "infer allocation width."
+                )
+            allocation_width = parallel.tp_size // parallel.nnodes
+        retained = initialize_runtime_topology(
+            RuntimeTopology(
+                runtime_instance_id=uuid.uuid4().hex,
+                initial_ep_size=inst.original_ep_size,
+                allocation_width=allocation_width,
+                effective_ep_size=inst.effective_ep_size,
+                max_committed_ep_size=inst.effective_ep_size,
+            )
+        )
+        inst.runtime_instance_id = retained.runtime_instance_id
 
     @classmethod
     def _init_joiner_state(cls, inst: ElasticEPState) -> None:
@@ -250,6 +282,14 @@ class ElasticEPStateManager:
             world_size = torch.distributed.get_world_size()
             inst.effective_ep_size = world_size
             inst.original_ep_size = world_size
+            from sglang.srt.elastic_ep.runtime_topology import get_runtime_topology
+
+            topology = get_runtime_topology()
+            if topology is None:
+                raise RuntimeError(
+                    "Elastic EP recovery joiner cannot observe runtime topology."
+                )
+            inst.runtime_instance_id = topology.runtime_instance_id
 
     @staticmethod
     def _select_device() -> torch.device:

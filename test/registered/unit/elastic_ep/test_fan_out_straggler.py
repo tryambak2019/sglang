@@ -27,6 +27,18 @@ async def _call(comm, obj, replies):
 
 
 class TestFanOutStraggler(CustomTestCase):
+    def test_two_sequential_calls_stay_separate(self):
+        """set_fan_out is only called by a resize, so the drain must be unreachable."""
+
+        async def body():
+            comm, results = _comm(), []
+            for base in (0, 10):
+                call = await _call(comm, "req", range(base, base + LAUNCH_FAN_OUT))
+                results.append(await asyncio.wait_for(call, timeout=1.0))
+            return results
+
+        self.assertEqual(asyncio.run(body()), [[0, 1, 2, 3], [10, 11, 12, 13]])
+
     def test_straggler_is_absorbed_not_handed_to_the_next_call(self):
         """The leak itself; without the drain the next call returns [99, 10, 11, 12]."""
 
@@ -98,6 +110,46 @@ class TestFanOutStraggler(CustomTestCase):
             return pending, out, await asyncio.wait_for(second, timeout=1.0)
 
         self.assertEqual(asyncio.run(body()), (True, ["r0", "r1"], ["n0", "n1"]))
+
+    def test_exact_non_tail_survivors_define_completion(self):
+        async def body():
+            comm = _comm()
+            call = asyncio.ensure_future(comm("recover", expected_senders={0, 1, 4, 5}))
+            await asyncio.sleep(0)
+            comm.handle_recv("failed-rank", sender=2)
+            comm.handle_recv("s4", sender=4)
+            comm.handle_recv("s0", sender=0)
+            comm.handle_recv("duplicate-s4", sender=4)
+            await asyncio.sleep(0)
+            pending = not call.done()
+            comm.handle_recv("s5", sender=5)
+            comm.handle_recv("s1", sender=1)
+            return pending, await asyncio.wait_for(call, timeout=1.0)
+
+        self.assertEqual(
+            asyncio.run(body()),
+            (True, ["s4", "s0", "s5", "s1"]),
+        )
+
+    def test_exact_sender_state_does_not_leak_to_next_call(self):
+        async def body():
+            comm = _comm()
+            first = asyncio.ensure_future(comm("a", expected_senders={0, 3}))
+            await asyncio.sleep(0)
+            comm.handle_recv("a0", sender=0)
+            comm.handle_recv("a3", sender=3)
+            first_out = await asyncio.wait_for(first, timeout=1.0)
+
+            second = asyncio.ensure_future(comm("b"))
+            await asyncio.sleep(0)
+            for sender in range(LAUNCH_FAN_OUT):
+                comm.handle_recv(f"b{sender}", sender=sender)
+            return first_out, await asyncio.wait_for(second, timeout=1.0)
+
+        self.assertEqual(
+            asyncio.run(body()),
+            (["a0", "a3"], ["b0", "b1", "b2", "b3"]),
+        )
 
 
 if __name__ == "__main__":

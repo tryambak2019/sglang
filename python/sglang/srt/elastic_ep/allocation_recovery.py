@@ -157,6 +157,11 @@ class AllocationRecoveryState:
     admitted_ranks: frozenset[int] = field(default_factory=frozenset)
     committed_ranks: frozenset[int] = field(default_factory=frozenset)
     ready_ranks: frozenset[int] = field(default_factory=frozenset)
+    survivor_ranks: frozenset[int] = field(default_factory=frozenset)
+    authorized_survivors: frozenset[int] = field(default_factory=frozenset)
+    committed_survivors: frozenset[int] = field(default_factory=frozenset)
+    committed_topology_generation: int | None = None
+    warmup_correlation_id: str | None = None
     last_error: str | None = None
 
     @property
@@ -188,8 +193,30 @@ class AllocationRecoveryState:
             )
         return observed
 
-    def authorize(self) -> None:
+    def authorize(
+        self,
+        survivor_ranks: Collection[int] = (),
+        accepted_survivors: Collection[int] | None = None,
+    ) -> None:
         self._require_phase(RecoveryPhase.OBSERVED_UNAVAILABLE)
+        survivors = frozenset(survivor_ranks)
+        accepted = (
+            survivors if accepted_survivors is None else frozenset(accepted_survivors)
+        )
+        overlap = survivors & self.target_ranks
+        if overlap:
+            raise RuntimeError(
+                "Recovery survivors overlap the unavailable target range "
+                f"(overlap={sorted(overlap)})."
+            )
+        if accepted != survivors:
+            raise RuntimeError(
+                "Recovery authorization requires one acknowledgement from every "
+                f"survivor (accepted={sorted(accepted)}, "
+                f"expected={sorted(survivors)})."
+            )
+        self.survivor_ranks = survivors
+        self.authorized_survivors = accepted
         self.phase = RecoveryPhase.AUTHORIZED
 
     def admit_replacement(self, ranks: Collection[int]) -> None:
@@ -197,17 +224,55 @@ class AllocationRecoveryState:
         self.admitted_ranks = self._complete_target(ranks)
         self.phase = RecoveryPhase.REPLACEMENT_ADMITTED
 
-    def commit_membership(self, ranks: Collection[int]) -> None:
+    def commit_membership(
+        self,
+        ranks: Collection[int],
+        survivor_acknowledgements: Collection[int] | None = None,
+        committed_topology_generation: int | None = None,
+    ) -> None:
         self._require_phase(RecoveryPhase.REPLACEMENT_ADMITTED)
+        acknowledgements = (
+            frozenset()
+            if survivor_acknowledgements is None
+            else frozenset(survivor_acknowledgements)
+        )
+        if acknowledgements != self.survivor_ranks:
+            raise RuntimeError(
+                "Recovery membership commit requires one acknowledgement from every "
+                f"frozen survivor (acknowledged={sorted(acknowledgements)}, "
+                f"expected={sorted(self.survivor_ranks)})."
+            )
         self.committed_ranks = self._complete_target(ranks)
+        self.committed_survivors = acknowledgements
+        if committed_topology_generation is not None and (
+            committed_topology_generation <= self.operation.topology_generation
+        ):
+            raise RuntimeError(
+                "Committed recovery topology generation must advance the operation "
+                "generation."
+            )
+        self.committed_topology_generation = committed_topology_generation
         self.phase = RecoveryPhase.MEMBERSHIP_COMMITTED
 
-    def begin_warmup(self) -> None:
+    def begin_warmup(self, correlation_id: str | None = None) -> None:
         self._require_phase(RecoveryPhase.MEMBERSHIP_COMMITTED)
+        if correlation_id is not None:
+            _validate_identity(correlation_id, "Recovery warmup correlation ID")
+        self.warmup_correlation_id = correlation_id
         self.phase = RecoveryPhase.WARMING_UP
 
-    def mark_ready(self, participating_ranks: Collection[int]) -> None:
+    def mark_ready(
+        self,
+        participating_ranks: Collection[int],
+        correlation_id: str | None = None,
+    ) -> None:
         self._require_phase(RecoveryPhase.WARMING_UP)
+        if self.warmup_correlation_id is not None and (
+            correlation_id != self.warmup_correlation_id
+        ):
+            raise RuntimeError(
+                "Recovery warmup acknowledgement has the wrong correlation ID."
+            )
         self.ready_ranks = self._complete_target(participating_ranks)
         self.phase = RecoveryPhase.READY
 

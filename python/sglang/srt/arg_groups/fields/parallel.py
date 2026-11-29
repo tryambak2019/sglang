@@ -349,10 +349,55 @@ class Parallel(msgspec.Struct):
             cli_name="--elastic-ep-join-rank-offset",
         ),
     ] = 0
+    elastic_ep_allocation_index: A[
+        Optional[int],
+        Arg(
+            help=(
+                "Stable zero-based allocation index used by Elastic EP automatic "
+                "bootstrap."
+            ),
+            cli_name="--elastic-ep-allocation-index",
+        ),
+    ] = None
+    elastic_ep_allocation_id: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Stable identity of the Elastic EP allocation owning this rank range."
+            ),
+            cli_name="--elastic-ep-allocation-id",
+        ),
+    ] = None
+    elastic_ep_allocation_incarnation: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Fresh physical incarnation identity for an Elastic EP allocation, "
+                "such as a Kubernetes Pod UID."
+            ),
+            cli_name="--elastic-ep-allocation-incarnation",
+        ),
+    ] = None
     elastic_ep_initial_size: A[
         Optional[int],
         "EP size used to define the immutable per-rank expert storage layout. "
         "Scale joiners must use the primary deployment's launch-time EP size.",
+    ] = None
+    elastic_ep_allocation_width: A[
+        Optional[int],
+        Arg(
+            help="Observed EP-rank width of one Elastic EP allocation.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = None
+    elastic_ep_runtime_instance_id: A[
+        Optional[str],
+        Arg(
+            help="Runtime-scoped identity retained with Elastic EP topology.",
+            no_cli=True,
+            resolvable=True,
+        ),
     ] = None
     max_ep_size: A[
         Optional[int],

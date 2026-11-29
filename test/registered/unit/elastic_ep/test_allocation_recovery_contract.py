@@ -134,6 +134,46 @@ class TestAllocationRecoveryState(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "terminal"):
             state.admit_replacement({2, 3})
 
+    def test_authorization_freezes_exact_non_tail_survivors(self):
+        state = AllocationRecoveryState(_operation())
+        state.authorize(
+            survivor_ranks={0, 1, 4, 5},
+            accepted_survivors={0, 1, 4, 5},
+        )
+        self.assertEqual(state.survivor_ranks, frozenset({0, 1, 4, 5}))
+
+        missing = AllocationRecoveryState(_operation())
+        with self.assertRaisesRegex(RuntimeError, "every survivor"):
+            missing.authorize(
+                survivor_ranks={0, 1, 4, 5},
+                accepted_survivors={0, 1, 4},
+            )
+
+    def test_target_rank_cannot_acknowledge_as_survivor(self):
+        state = AllocationRecoveryState(_operation())
+        with self.assertRaisesRegex(RuntimeError, "overlap"):
+            state.authorize(survivor_ranks={0, 2})
+
+    def test_membership_commit_requires_frozen_survivor_consensus(self):
+        state = AllocationRecoveryState(_operation())
+        state.authorize(survivor_ranks={0, 1, 4, 5})
+        state.admit_replacement({2, 3})
+        with self.assertRaisesRegex(RuntimeError, "every frozen survivor"):
+            state.commit_membership({2, 3}, survivor_acknowledgements={0, 1, 4})
+        state.commit_membership({2, 3}, survivor_acknowledgements={0, 1, 4, 5})
+        self.assertEqual(state.committed_survivors, frozenset({0, 1, 4, 5}))
+
+    def test_warmup_is_correlated_and_all_member(self):
+        state = AllocationRecoveryState(_operation())
+        state.authorize()
+        state.admit_replacement({2, 3})
+        state.commit_membership({2, 3})
+        state.begin_warmup("warmup-recover-a2")
+        with self.assertRaisesRegex(RuntimeError, "correlation"):
+            state.mark_ready({2, 3}, correlation_id="stale-warmup")
+        state.mark_ready({2, 3}, correlation_id="warmup-recover-a2")
+        self.assertEqual(state.phase, RecoveryPhase.READY)
+
 
 if __name__ == "__main__":
     unittest.main()

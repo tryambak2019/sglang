@@ -2630,6 +2630,80 @@ class ScaleElasticEPReqOutput(BaseReq, kw_only=True):
     retry_when_joiner_announces: bool = False  # No joiner announced yet; resend later.
 
 
+class ObserveElasticEPAllocationReqInput(BaseReq, kw_only=True):
+    """Fenced proof that one complete allocation range is unavailable."""
+
+    runtime_instance_id: str
+    topology_generation: int
+    allocation_id: str
+    rank_offset: int
+    rank_count: int
+    failed_allocation_incarnation: str
+    membership_epoch: int
+
+
+class ObserveElasticEPAllocationReqOutput(BaseReq, kw_only=True):
+    accepted: bool
+    message: str
+    observation_key: Optional[str] = None
+
+
+class RecoverElasticEPAllocationReqInput(BaseReq, kw_only=True):
+    """Restore the exact fixed rank range owned by one fenced allocation."""
+
+    runtime_instance_id: str
+    operation_id: str
+    allocation_id: str
+    failed_allocation_incarnation: str
+    replacement_allocation_incarnation: str
+    topology_generation: int
+    rank_offset: int
+    rank_count: int
+    stage: str = "prepare"
+    survivor_ranks: List[int] = []
+
+
+class RecoverElasticEPAllocationReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str
+    conflict: bool = False
+    operation_id: Optional[str] = None
+    responder_rank: Optional[int] = None
+    recovery_phase: str = "idle"
+    terminal: bool = False
+
+
+class GetElasticEPRecoveryReqInput(BaseReq, kw_only=True):
+    runtime_instance_id: str
+    operation_id: str
+
+
+class GetElasticEPRecoveryReqOutput(BaseReq, kw_only=True):
+    found: bool
+    operation_id: str
+    recovery_phase: str = "idle"
+    terminal: bool = False
+    last_error: Optional[str] = None
+    admitted_ranks: List[int] = []
+    committed_ranks: List[int] = []
+    ready_ranks: List[int] = []
+    survivor_ranks: List[int] = []
+
+
+class WarmupElasticEPRecoveryReqInput(BaseReq, kw_only=True):
+    runtime_instance_id: str
+    operation_id: str
+    correlation_id: str
+
+
+class WarmupElasticEPRecoveryReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str
+    operation_id: str
+    responder_rank: int
+    recovery_phase: str
+
+
 class ElasticControlOutput(BaseReq, kw_only=True):
     """A control reply stamped with its sender's DP rank, so a fan-out that narrows
     mid-call can drop the replies retirees sent and wait on the survivors."""

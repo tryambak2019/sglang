@@ -11,6 +11,7 @@ from sglang.srt.elastic_ep.runtime_topology import (
     commit_runtime_topology,
     get_membership_observation,
     get_runtime_topology,
+    initialize_runtime_topology,
     publish_membership_observation,
     publish_runtime_topology,
     validate_append_candidate,
@@ -81,6 +82,15 @@ class TestRuntimeTopology(unittest.TestCase):
         self.assertEqual(committed.effective_ep_size, 6)
         self.assertEqual(committed.max_committed_ep_size, 8)
         self.assertEqual(committed.topology_generation, 4)
+
+    def test_concurrent_scheduler_startup_adopts_first_runtime_identity(self):
+        first = initialize_runtime_topology(_topology())
+        candidate = RuntimeTopology(
+            **{**_topology().__dict__, "runtime_instance_id": "runtime-racer"}
+        )
+        second = initialize_runtime_topology(candidate)
+        self.assertEqual(first.runtime_instance_id, "runtime-1")
+        self.assertEqual(second, first)
 
     def test_same_generation_conflict_is_rejected(self):
         publish_runtime_topology(_topology())

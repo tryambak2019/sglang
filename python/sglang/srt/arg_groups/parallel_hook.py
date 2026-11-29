@@ -647,6 +647,18 @@ def handle_elastic_ep(server_args: Any):
                 "--elastic-ep-join-rank-offset set to the current "
                 "effective EP size."
             )
+        elif cfg.ep_join_mode == "recover":
+            assert cfg.ep_join_rank_offset > 0, (
+                "Elastic EP allocation recovery cannot replace the primary/control "
+                "rank and requires --elastic-ep-join-rank-offset > 0."
+            )
+            assert cfg.elastic_ep_allocation_id, (
+                "Elastic EP allocation recovery requires --elastic-ep-allocation-id."
+            )
+            assert cfg.elastic_ep_allocation_incarnation, (
+                "Elastic EP allocation recovery requires a fresh "
+                "--elastic-ep-allocation-incarnation."
+            )
     if cfg.ep_join_rank_offset != 0:
         assert cfg.ep_join_mode in ("scale", "recover"), (
             "--elastic-ep-join-rank-offset is only valid with "
