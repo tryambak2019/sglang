@@ -1,0 +1,90 @@
+name: Probe Elastic EP 35376 foundation compatibility
+
+on:
+  push:
+    branches:
+      - validation/elastic-ep-allocation-replacement
+    paths:
+      - validation/probe_elastic_ep_35376.py
+      - .github/workflows/probe-elastic-ep-35376.yml
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: Candidate official SGLang image (tag or digest; resolved to digest)
+        required: true
+        default: lmsysorg/sglang:dev-cu13
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-elastic-ep-35376-${{ inputs.base_image || 'lmsysorg-sglang-dev-cu13' }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out validation source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve immutable base image
+        id: image
+        shell: bash
+        env:
+          REQUESTED_IMAGE: ${{ inputs.base_image || 'lmsysorg/sglang:dev-cu13' }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED_IMAGE" =~ ^[A-Za-z0-9._/:@-]+$ ]]
+          docker pull "$REQUESTED_IMAGE"
+          resolved="$(docker image inspect "$REQUESTED_IMAGE" \
+            --format '{{index .RepoDigests 0}}')"
+          [[ "$resolved" =~ @sha256:[0-9a-f]{64}$ ]]
+          digest="${resolved##*@}"
+          echo "image=$resolved" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Run fail-closed compatibility probe
+        env:
+          RESOLVED_IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          docker run --rm \
+            --entrypoint python \
+            -v "$PWD/validation/probe_elastic_ep_35376.py:/tmp/probe.py:ro" \
+            -v "$PWD/evidence:/evidence" \
+            "$RESOLVED_IMAGE" \
+            /tmp/probe.py --output /evidence/compatibility.json
+
+      - name: Record resumable input manifest
+        env:
+          RESOLVED_IMAGE: ${{ steps.image.outputs.image }}
+          RESOLVED_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg base_image "$RESOLVED_IMAGE" \
+            --arg base_digest "$RESOLVED_DIGEST" \
+            --arg validation_revision "$GITHUB_SHA" \
+            --slurpfile compatibility evidence/compatibility.json \
+            '{schema_version:1,base_image:$base_image,base_digest:$base_digest,validation_revision:$validation_revision,compatibility:$compatibility[0]}' \
+            > evidence/foundation-input.json
+          {
+            echo '## Elastic EP #35376 foundation probe'
+            echo
+            echo "Compatible base: \`$RESOLVED_IMAGE\`"
+            echo
+            echo 'Use this exact value as `base_image` for the foundation workflow.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compatibility evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: elastic-ep-35376-foundation-probe
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30

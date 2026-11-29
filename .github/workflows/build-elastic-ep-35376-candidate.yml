@@ -1,0 +1,200 @@
+name: Build Elastic EP 35376 candidate images
+
+on:
+  workflow_dispatch:
+    inputs:
+      foundation_image:
+        description: Published foundation reference including @sha256
+        required: true
+      foundation_digest:
+        description: Exact foundation sha256 digest
+        required: true
+      candidate:
+        description: Candidate image(s) to publish
+        required: true
+        type: choice
+        options:
+          - both
+          - m1
+          - m2
+        default: both
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: build-elastic-ep-35376-candidates-${{ inputs.foundation_digest }}-${{ inputs.candidate }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/sglang-35376
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+      m1_commit: ${{ steps.inputs.outputs.m1_commit }}
+      m1_sha256: ${{ steps.inputs.outputs.m1_sha256 }}
+      m2_commit: ${{ steps.inputs.outputs.m2_commit }}
+      m2_sha256: ${{ steps.inputs.outputs.m2_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate foundation identity
+        env:
+          FOUNDATION_IMAGE: ${{ inputs.foundation_image }}
+          FOUNDATION_DIGEST: ${{ inputs.foundation_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$FOUNDATION_IMAGE" =~ ^[A-Za-z0-9._/:@-]+@sha256:[0-9a-f]{64}$ ]]
+          [[ "$FOUNDATION_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "${FOUNDATION_IMAGE##*@}" = "$FOUNDATION_DIGEST"
+      - name: Load immutable candidate inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          source validation/elastic-ep-35376-inputs.env
+          for value in "$MILESTONE_1_COMMIT" "$MILESTONE_2_COMMIT"; do
+            [[ "$value" =~ ^[0-9a-f]{40}$ ]]
+          done
+          for value in "$MILESTONE_1_ARCHIVE_SHA256" "$MILESTONE_2_ARCHIVE_SHA256"; do
+            [[ "$value" =~ ^[0-9a-f]{64}$ ]]
+          done
+          echo "m1_commit=$MILESTONE_1_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "m1_sha256=$MILESTONE_1_ARCHIVE_SHA256" >> "$GITHUB_OUTPUT"
+          echo "m2_commit=$MILESTONE_2_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "m2_sha256=$MILESTONE_2_ARCHIVE_SHA256" >> "$GITHUB_OUTPUT"
+      - name: Build candidate matrix
+        id: matrix
+        env:
+          REQUESTED: ${{ inputs.candidate }}
+        run: |
+          case "$REQUESTED" in
+            both) value='{"include":[{"milestone":"m1"},{"milestone":"m2"}]}' ;;
+            m1|m2) value="{\"include\":[{\"milestone\":\"$REQUESTED\"}]}" ;;
+            *) exit 1 ;;
+          esac
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Select immutable candidate
+        id: candidate
+        shell: bash
+        env:
+          MILESTONE: ${{ matrix.milestone }}
+          M1_COMMIT: ${{ needs.prepare.outputs.m1_commit }}
+          M1_SHA256: ${{ needs.prepare.outputs.m1_sha256 }}
+          M2_COMMIT: ${{ needs.prepare.outputs.m2_commit }}
+          M2_SHA256: ${{ needs.prepare.outputs.m2_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "$MILESTONE" = m1 ]]; then
+            commit="$M1_COMMIT"; archive="$M1_SHA256"
+          else
+            commit="$M2_COMMIT"; archive="$M2_SHA256"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "short=${commit:0:12}" >> "$GITHUB_OUTPUT"
+      - name: Build and publish source overlay
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: validation/elastic-ep-35376.Dockerfile
+          target: candidate
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.milestone }}:${{ steps.candidate.outputs.short }}
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.milestone }}:validation-${{ github.sha }}
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            BASE_IMAGE=${{ inputs.foundation_image }}
+            FOUNDATION_IMAGE=${{ inputs.foundation_image }}
+            FOUNDATION_IMAGE_DIGEST=${{ inputs.foundation_digest }}
+            CANDIDATE_REPOSITORY=tryambak2019/sglang
+            CANDIDATE_COMMIT=${{ steps.candidate.outputs.commit }}
+            CANDIDATE_ARCHIVE_SHA256=${{ steps.candidate.outputs.archive }}
+            CANDIDATE_MILESTONE=${{ matrix.milestone }}
+            MILESTONE_1_COMMIT=${{ needs.prepare.outputs.m1_commit }}
+      - name: Resolve runnable AMD64 digest
+        id: digest
+        shell: bash
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          MILESTONE: ${{ matrix.milestone }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_PREFIX}-${MILESTONE}"
+          manifest="$(docker buildx imagetools inspect "$image@$INDEX_DIGEST" --raw)"
+          amd64="$(jq -r '
+            if has("manifests") then
+              [.manifests[]
+                | select(.platform.os == "linux")
+                | select(.platform.architecture == "amd64")
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest][0] // empty
+            else empty end
+          ' <<<"$manifest")"
+          [[ -n "$amd64" ]] || amd64="$INDEX_DIGEST"
+          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$amd64" >> "$GITHUB_OUTPUT"
+      - name: Record candidate checkpoint
+        env:
+          MILESTONE: ${{ matrix.milestone }}
+          CANDIDATE_COMMIT: ${{ steps.candidate.outputs.commit }}
+          CANDIDATE_ARCHIVE_SHA256: ${{ steps.candidate.outputs.archive }}
+          CANDIDATE_DIGEST: ${{ steps.digest.outputs.digest }}
+          FOUNDATION_IMAGE: ${{ inputs.foundation_image }}
+          FOUNDATION_DIGEST: ${{ inputs.foundation_digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          image="${IMAGE_PREFIX}-${MILESTONE}@${CANDIDATE_DIGEST}"
+          jq -n \
+            --arg milestone "$MILESTONE" \
+            --arg candidate_commit "$CANDIDATE_COMMIT" \
+            --arg candidate_archive_sha256 "$CANDIDATE_ARCHIVE_SHA256" \
+            --arg candidate_image "$image" \
+            --arg candidate_digest "$CANDIDATE_DIGEST" \
+            --arg foundation_image "$FOUNDATION_IMAGE" \
+            --arg foundation_digest "$FOUNDATION_DIGEST" \
+            --arg validation_revision "$GITHUB_SHA" \
+            '{schema_version:1,milestone:$milestone,candidate_commit:$candidate_commit,candidate_archive_sha256:$candidate_archive_sha256,candidate_image:$candidate_image,candidate_digest:$candidate_digest,foundation_image:$foundation_image,foundation_digest:$foundation_digest,validation_revision:$validation_revision}' \
+            > "evidence/${MILESTONE}.json"
+          {
+            echo "## Elastic EP #35376 ${MILESTONE^^} candidate"
+            echo
+            echo "\`SGLANG_IMAGE=$image\`"
+            echo "\`EXPECTED_IMAGE_ID=$CANDIDATE_DIGEST\`"
+            echo
+            echo "Candidate commit: \`$CANDIDATE_COMMIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elastic-ep-35376-${{ matrix.milestone }}-candidate
+          path: evidence/${{ matrix.milestone }}.json
+          if-no-files-found: error
+          retention-days: 30

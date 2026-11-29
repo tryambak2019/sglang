@@ -1,0 +1,575 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Digest-pinned Kubernetes conformance campaign for Elastic EP issue #35376.
+# Each scenario creates an independent three-allocation cluster (2 GPUs per
+# allocation by default), so a completed scenario is a durable resume point.
+
+set -Eeuo pipefail
+
+readonly EXPECTED_M1_SHA="790590829c8e26ca9c1e9223b1717145905d4bdc"
+readonly EXPECTED_M2_SHA="482934885de4a783f4c99262bfd015458c681586"
+readonly APP="sglang-elastic-ep-35376"
+
+SGLANG_IMAGE="${SGLANG_IMAGE:-}"
+EXPECTED_IMAGE_ID="${EXPECTED_IMAGE_ID:-}"
+EXPECTED_CANDIDATE_SHA="${EXPECTED_CANDIDATE_SHA:-$EXPECTED_M2_SHA}"
+EXPECTED_MILESTONE="${EXPECTED_MILESTONE:-m2}"
+NAMESPACE_PREFIX="${NAMESPACE_PREFIX:-sglang-elastic-ep-35376}"
+MODEL="${MODEL:-Qwen/Qwen1.5-MoE-A2.7B-Chat}"
+MODEL_REVISION="${MODEL_REVISION:-ec052fda178e241c7c443468d2fa1db6618996be}"
+GPU_RESOURCE_KEY="${GPU_RESOURCE_KEY:-nvidia.com/gpu}"
+GPU_RESOURCE_COUNT="${GPU_RESOURCE_COUNT:-2}"
+RDMA_RESOURCE_KEY="${RDMA_RESOURCE_KEY:-}"
+RDMA_RESOURCE_COUNT="${RDMA_RESOURCE_COUNT:-1}"
+UCX_TLS="${UCX_TLS:-}"
+UCX_NET_DEVICES="${UCX_NET_DEVICES:-}"
+MOONCAKE_IB_DEVICE="${MOONCAKE_IB_DEVICE:-}"
+SGLANG_TCP_STORE_PORT="${SGLANG_TCP_STORE_PORT:-29600}"
+HF_TOKEN_SECRET_NAME="${HF_TOKEN_SECRET_NAME:-}"
+HF_CACHE_PVC="${HF_CACHE_PVC:-}"
+IMAGE_PULL_SECRET="${IMAGE_PULL_SECRET:-}"
+NODE_SELECTOR_KEY="${NODE_SELECTOR_KEY:-}"
+NODE_SELECTOR_VALUE="${NODE_SELECTOR_VALUE:-}"
+SCENARIOS="${SCENARIOS:-m1-tail,m1-non-tail,m2-partial-tail,m2-partial-non-tail}"
+STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-1800}"
+RECOVERY_TIMEOUT_SECONDS="${RECOVERY_TIMEOUT_SECONDS:-1200}"
+REQUEST_TIMEOUT_SECONDS="${REQUEST_TIMEOUT_SECONDS:-180}"
+POD_ACTIVE_DEADLINE_SECONDS="${POD_ACTIVE_DEADLINE_SECONDS:-7200}"
+KEEP_RESOURCES="${KEEP_RESOURCES:-false}"
+LOCAL_PORT="${LOCAL_PORT:-21000}"
+RUN_ID="${RUN_ID:-$(date -u +%Y%m%dt%H%M%Sz)}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-$(pwd)/elastic-ep-35376-evidence-${RUN_ID}}"
+
+VERDICT="INCONCLUSIVE"
+VERDICT_REASON="campaign did not complete"
+CURRENT_SCENARIO="preflight"
+CURRENT_NAMESPACE=""
+PORT_FORWARD_PID=""
+IMPLEMENTATION_PHASE=false
+FINALIZED=false
+
+mkdir -p "$EVIDENCE_DIR"
+EVENT_LOG="$EVIDENCE_DIR/events.log"
+STAGE_LOG="$EVIDENCE_DIR/stages.tsv"
+RESULTS_FILE="$EVIDENCE_DIR/results.tsv"
+touch "$EVENT_LOG" "$STAGE_LOG" "$RESULTS_FILE"
+
+emit() {
+  local level="$1"
+  shift
+  local line="[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $level: $*"
+  printf '%s\n' "$line" | tee -a "$EVENT_LOG"
+}
+
+mark_stage() {
+  local scenario="$1" stage="$2" status="$3" detail="${4:-}"
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$scenario" "$stage" "$status" "$detail" \
+    >> "$STAGE_LOG"
+  emit INFO "scenario=$scenario stage=$stage status=$status $detail"
+}
+
+die() {
+  VERDICT_REASON="$*"
+  if [[ "$IMPLEMENTATION_PHASE" == true ]]; then
+    VERDICT="NO"
+  else
+    VERDICT="INCONCLUSIVE"
+  fi
+  emit FAILURE "$*"
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+kube() {
+  kubectl --request-timeout=30s "$@"
+}
+
+api() {
+  local method="$1" path="$2" body="${3:-}" output="${4:-/dev/stdout}"
+  local -a args=(-fsS --retry 2 --max-time "$REQUEST_TIMEOUT_SECONDS" -X "$method")
+  if [[ -n "$body" ]]; then
+    args+=(-H 'Content-Type: application/json' --data "$body")
+  fi
+  curl "${args[@]}" "http://127.0.0.1:${LOCAL_PORT}${path}" > "$output"
+}
+
+stop_port_forward() {
+  if [[ -n "$PORT_FORWARD_PID" ]]; then
+    kill "$PORT_FORWARD_PID" 2>/dev/null || true
+    wait "$PORT_FORWARD_PID" 2>/dev/null || true
+    PORT_FORWARD_PID=""
+  fi
+}
+
+cleanup_namespace() {
+  stop_port_forward
+  if [[ -n "$CURRENT_NAMESPACE" && "$KEEP_RESOURCES" != true ]]; then
+    kube delete namespace "$CURRENT_NAMESPACE" --wait=false >/dev/null 2>&1 || true
+  fi
+}
+
+write_summary() {
+  local summary="$EVIDENCE_DIR/SUMMARY.md"
+  {
+    echo '# Elastic EP #35376 conformance summary'
+    echo
+    echo "- Run ID: \`$RUN_ID\`"
+    echo "- Final verdict: **$VERDICT**"
+    echo "- Reason: $VERDICT_REASON"
+    echo "- Candidate image: \`$SGLANG_IMAGE\`"
+    echo "- Expected image ID: \`$EXPECTED_IMAGE_ID\`"
+    echo "- Expected candidate: \`$EXPECTED_CANDIDATE_SHA\` ($EXPECTED_MILESTONE)"
+    echo "- M1 foundation: \`$EXPECTED_M1_SHA\`"
+    echo "- Model: \`$MODEL@$MODEL_REVISION\`"
+    echo "- Scenarios: \`$SCENARIOS\`"
+    echo
+    echo '## Scenario results'
+    echo
+    echo '| Scenario | Verdict | Detail |'
+    echo '|---|---|---|'
+    while IFS=$'\t' read -r scenario result detail; do
+      [[ -n "$scenario" ]] || continue
+      echo "| $scenario | $result | ${detail//|/\\|} |"
+    done < "$RESULTS_FILE"
+    echo
+    echo '## Stage ledger'
+    echo
+    echo '| Time (UTC) | Scenario | Stage | Status | Detail |'
+    echo '|---|---|---|---|---|'
+    while IFS=$'\t' read -r time scenario stage status detail; do
+      [[ -n "$time" ]] || continue
+      echo "| $time | $scenario | $stage | $status | ${detail//|/\\|} |"
+    done < "$STAGE_LOG"
+    echo
+    echo '## Evidence'
+    echo
+    echo 'Each scenario directory contains image identities, API payloads, baseline and recovered outputs, pod descriptions, logs, and Kubernetes events.'
+  } > "$summary"
+
+  jq -n \
+    --arg verdict "$VERDICT" \
+    --arg reason "$VERDICT_REASON" \
+    --arg image "$SGLANG_IMAGE" \
+    --arg image_id "$EXPECTED_IMAGE_ID" \
+    --arg candidate "$EXPECTED_CANDIDATE_SHA" \
+    --arg milestone "$EXPECTED_MILESTONE" \
+    --arg summary "$summary" \
+    '{schema_version:1,verdict:$verdict,reason:$reason,image:$image,image_id:$image_id,candidate_commit:$candidate,milestone:$milestone,summary:$summary}' \
+    > "$EVIDENCE_DIR/verdict.json"
+}
+
+finalize() {
+  local rc=$?
+  [[ "$FINALIZED" == false ]] || return
+  FINALIZED=true
+  cleanup_namespace
+  if [[ "$CURRENT_SCENARIO" != preflight ]] && ! awk -F '\t' -v s="$CURRENT_SCENARIO" '$1 == s {found=1} END {exit !found}' "$RESULTS_FILE"; then
+    printf '%s\t%s\t%s\n' "$CURRENT_SCENARIO" "$VERDICT" "$VERDICT_REASON" >> "$RESULTS_FILE"
+  fi
+  if [[ "$rc" -eq 0 && "$VERDICT" == INCONCLUSIVE ]]; then
+    VERDICT="YES"
+    VERDICT_REASON="all selected scenarios passed"
+  fi
+  write_summary || true
+  printf 'FINAL_VERDICT=%s\n' "$VERDICT"
+  printf 'SUMMARY_PATH=%s\n' "$EVIDENCE_DIR/SUMMARY.md"
+  printf 'EVIDENCE_DIR=%s\n' "$EVIDENCE_DIR"
+}
+trap finalize EXIT
+trap 'VERDICT_REASON="interrupted by signal"; exit 130' INT TERM
+
+validate_inputs() {
+  for command in kubectl curl jq python3; do require_command "$command"; done
+  [[ "$SGLANG_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]] || die "SGLANG_IMAGE must be digest-pinned"
+  [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || die "EXPECTED_IMAGE_ID must be sha256:<64 hex>"
+  [[ "${SGLANG_IMAGE##*@}" == "$EXPECTED_IMAGE_ID" ]] || die "image reference and EXPECTED_IMAGE_ID differ"
+  [[ "$EXPECTED_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || die "EXPECTED_CANDIDATE_SHA must be a full commit"
+  [[ "$EXPECTED_MILESTONE" =~ ^m[12]$ ]] || die "EXPECTED_MILESTONE must be m1 or m2"
+  [[ -n "$RDMA_RESOURCE_KEY" && -n "$UCX_TLS" && -n "$UCX_NET_DEVICES" && -n "$MOONCAKE_IB_DEVICE" ]] || \
+    die "RDMA_RESOURCE_KEY, UCX_TLS, UCX_NET_DEVICES, and MOONCAKE_IB_DEVICE are required"
+  [[ "$GPU_RESOURCE_COUNT" == 2 ]] || die "this allocation-width campaign requires GPU_RESOURCE_COUNT=2"
+  kube version -o json > "$EVIDENCE_DIR/kubernetes-version.json"
+  mark_stage preflight inputs PASSED
+}
+
+yaml_optional_pull_secret() {
+  [[ -z "$IMAGE_PULL_SECRET" ]] || cat <<EOF
+  imagePullSecrets:
+    - name: "$IMAGE_PULL_SECRET"
+EOF
+}
+
+yaml_optional_selector() {
+  [[ -z "$NODE_SELECTOR_KEY" ]] || cat <<EOF
+  nodeSelector:
+    $NODE_SELECTOR_KEY: "$NODE_SELECTOR_VALUE"
+EOF
+}
+
+yaml_optional_hf_env() {
+  [[ -z "$HF_TOKEN_SECRET_NAME" ]] || cat <<EOF
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: "$HF_TOKEN_SECRET_NAME"
+              key: HF_TOKEN
+EOF
+}
+
+yaml_optional_cache() {
+  [[ -z "$HF_CACHE_PVC" ]] || cat <<EOF
+        - name: hf-cache
+          mountPath: /root/.cache/huggingface
+EOF
+}
+
+yaml_optional_cache_volume() {
+  [[ -z "$HF_CACHE_PVC" ]] || cat <<EOF
+    - name: hf-cache
+      persistentVolumeClaim:
+        claimName: "$HF_CACHE_PVC"
+EOF
+}
+
+render_pod() {
+  local name="$1" role="$2" node_rank="$3" service="$4" allocation="$5" incarnation="$6"
+  local join_mode="${7:-}" offset="${8:-0}"
+  local geometry join_args=""
+  if [[ "$join_mode" == recover ]]; then
+    geometry="--tp 2 --nnodes 1 --node-rank 0 --attn-dp-size 2"
+    join_args="--elastic-ep-join-mode recover --elastic-ep-join-rank-offset $offset"
+  else
+    geometry="--tp 6 --nnodes 3 --node-rank $node_rank --attn-dp-size 6"
+  fi
+  cat <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "$name"
+  namespace: "$CURRENT_NAMESPACE"
+  labels:
+    app.kubernetes.io/name: "$APP"
+    app.kubernetes.io/instance: "$CURRENT_SCENARIO-$RUN_ID"
+    allocation-role: "$role"
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: $POD_ACTIVE_DEADLINE_SECONDS
+$(yaml_optional_pull_secret)
+$(yaml_optional_selector)
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: "$CURRENT_SCENARIO-$RUN_ID"
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: sglang
+      image: "$SGLANG_IMAGE"
+      imagePullPolicy: Always
+      command: ["/bin/bash", "-lc"]
+      args:
+        - |
+          set -Eeuo pipefail
+          test "\$(cat /opt/candidate-source/.candidate-head)" = "$EXPECTED_CANDIDATE_SHA"
+          test "\$(cat /opt/candidate-source/.candidate-milestone)" = "$EXPECTED_MILESTONE"
+          python /usr/local/bin/probe-elastic-ep-35376 \
+            --expected-candidate "$EXPECTED_CANDIDATE_SHA" \
+            --expected-milestone "$EXPECTED_MILESTONE"
+          exec sglang serve \
+            --model-path "$MODEL" \
+            --revision "$MODEL_REVISION" \
+            --host 0.0.0.0 --port 30000 \
+            --device cuda --trust-remote-code \
+            $geometry \
+            --dist-init-addr "$service:26555" \
+            --enable-dp-lm-head \
+            --elastic-ep-backend mooncake \
+            --moe-a2a-backend nixl \
+            --load-balance-method round_robin \
+            --enable-eplb --ep-num-redundant-experts 2 \
+            --moe-dense-tp-size 1 \
+            --disable-custom-all-reduce \
+            --elastic-ep-initial-size 6 \
+            --max-ep-size 8 \
+            --elastic-ep-retiree-lifecycle external \
+            --elastic-ep-allocation-id "$allocation" \
+            --elastic-ep-allocation-incarnation "$incarnation" \
+            $join_args \
+            --mooncake-ib-device "$MOONCAKE_IB_DEVICE"
+      env:
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: PYTHONPATH
+          value: /opt/candidate-source/python
+        - name: SGLANG_RUST_BUILD_MODE
+          value: never
+        - name: SGLANG_NIXL_EP_BF16_DISPATCH
+          value: "1"
+        - name: SGLANG_TCP_STORE_PORT
+          value: "$SGLANG_TCP_STORE_PORT"
+        - name: UCX_TLS
+          value: "$UCX_TLS"
+        - name: UCX_NET_DEVICES
+          value: "$UCX_NET_DEVICES"
+        - name: NCCL_DEBUG
+          value: INFO
+$(yaml_optional_hf_env)
+      resources:
+        limits:
+          $GPU_RESOURCE_KEY: "$GPU_RESOURCE_COUNT"
+          $RDMA_RESOURCE_KEY: "$RDMA_RESOURCE_COUNT"
+      volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
+$(yaml_optional_cache)
+  volumes:
+    - name: dshm
+      emptyDir:
+        medium: Memory
+$(yaml_optional_cache_volume)
+EOF
+}
+
+start_port_forward() {
+  local service="$1" log="$2"
+  stop_port_forward
+  kube -n "$CURRENT_NAMESPACE" port-forward "service/$service" "$LOCAL_PORT:30000" > "$log" 2>&1 &
+  PORT_FORWARD_PID=$!
+  for _ in $(seq 1 60); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${LOCAL_PORT}/health" >/dev/null; then return 0; fi
+    kill -0 "$PORT_FORWARD_PID" 2>/dev/null || return 1
+    sleep 2
+  done
+  return 1
+}
+
+wait_for_server() {
+  local service="$1" scenario_dir="$2" deadline=$((SECONDS + STARTUP_TIMEOUT_SECONDS))
+  while (( SECONDS < deadline )); do
+    if start_port_forward "$service" "$scenario_dir/port-forward.log"; then return 0; fi
+    sleep 10
+  done
+  return 1
+}
+
+capture_cluster() {
+  local scenario_dir="$1"
+  kube -n "$CURRENT_NAMESPACE" get pods -o wide > "$scenario_dir/pods.txt" 2>&1 || true
+  kube -n "$CURRENT_NAMESPACE" get pods -o json > "$scenario_dir/pods.json" 2>&1 || true
+  kube -n "$CURRENT_NAMESPACE" get events --sort-by=.lastTimestamp > "$scenario_dir/events.txt" 2>&1 || true
+  for pod in $(kube -n "$CURRENT_NAMESPACE" get pods -o name 2>/dev/null || true); do
+    local short="${pod#pod/}"
+    kube -n "$CURRENT_NAMESPACE" describe "$pod" > "$scenario_dir/${short}.describe.txt" 2>&1 || true
+    kube -n "$CURRENT_NAMESPACE" logs "$pod" --all-containers > "$scenario_dir/${short}.log" 2>&1 || true
+  done
+}
+
+verify_pod_images() {
+  local scenario_dir="$1"
+  kube -n "$CURRENT_NAMESPACE" get pods -o json | jq -e --arg digest "$EXPECTED_IMAGE_ID" '
+    [.items[].status.containerStatuses[]?.imageID] as $ids
+    | ($ids | length) > 0
+    and all($ids[]; contains($digest))
+  ' > "$scenario_dir/image-verification.json"
+}
+
+wait_state() {
+  local jq_filter="$1" output="$2" deadline=$((SECONDS + RECOVERY_TIMEOUT_SECONDS))
+  while (( SECONDS < deadline )); do
+    if api GET /is_scaling_elastic_ep "" "$output.tmp" 2>/dev/null && jq -e "$jq_filter" "$output.tmp" >/dev/null; then
+      mv "$output.tmp" "$output"
+      return 0
+    fi
+    sleep 5
+  done
+  [[ ! -f "$output.tmp" ]] || mv "$output.tmp" "$output"
+  return 1
+}
+
+wait_recovery_ready() {
+  local runtime="$1" operation="$2" output="$3" deadline=$((SECONDS + RECOVERY_TIMEOUT_SECONDS))
+  while (( SECONDS < deadline )); do
+    if api GET "/elastic_ep_recovery/$operation?runtime_instance_id=$runtime" "" "$output.tmp" 2>/dev/null; then
+      local phase
+      phase="$(jq -r '.recovery_phase // empty' "$output.tmp")"
+      if [[ "$phase" == ready ]]; then mv "$output.tmp" "$output"; return 0; fi
+      if [[ "$phase" == failed ]]; then mv "$output.tmp" "$output"; return 1; fi
+    fi
+    sleep 5
+  done
+  [[ ! -f "$output.tmp" ]] || mv "$output.tmp" "$output"
+  return 1
+}
+
+generate() {
+  local output="$1"
+  api POST /generate \
+    '{"text":"The capital of France is","sampling_params":{"temperature":0,"max_new_tokens":16}}' \
+    "$output"
+  jq -e '.text | type == "string" and length > 0' "$output" >/dev/null
+}
+
+run_scenario() {
+  local scenario="$1" mode target_offset target_index
+  CURRENT_SCENARIO="$scenario"
+  IMPLEMENTATION_PHASE=false
+  case "$scenario" in
+    m1-tail) mode=m1; target_offset=4; target_index=2 ;;
+    m1-non-tail) mode=m1; target_offset=2; target_index=1 ;;
+    m2-partial-tail) mode=m2; target_offset=4; target_index=2 ;;
+    m2-partial-non-tail) mode=m2; target_offset=2; target_index=1 ;;
+    *) die "unknown scenario: $scenario" ;;
+  esac
+  if [[ "$mode" == m2 && "$EXPECTED_MILESTONE" != m2 ]]; then
+    die "M2 scenario requested with a non-M2 candidate"
+  fi
+
+  local scenario_token="${scenario//-/_}"
+  CURRENT_NAMESPACE="${NAMESPACE_PREFIX}-${scenario//_/-}-${RUN_ID,,}"
+  CURRENT_NAMESPACE="${CURRENT_NAMESPACE:0:63}"
+  local dir="$EVIDENCE_DIR/$scenario" service="${scenario_token//_/-}-primary"
+  mkdir -p "$dir"
+  mark_stage "$scenario" namespace STARTED "$CURRENT_NAMESPACE"
+  kube create namespace "$CURRENT_NAMESPACE" > "$dir/namespace.txt"
+
+  cat <<EOF | kube apply -f -
+apiVersion: v1
+kind: Service
+metadata:
+  name: "$service"
+  namespace: "$CURRENT_NAMESPACE"
+spec:
+  selector:
+    app.kubernetes.io/instance: "$CURRENT_SCENARIO-$RUN_ID"
+    allocation-role: a0
+  ports:
+    - name: http
+      port: 30000
+      targetPort: 30000
+    - name: dist
+      port: 26555
+      targetPort: 26555
+EOF
+
+  local -a pod_names=()
+  local i pod incarnation
+  for i in 0 1 2; do
+    pod="${scenario_token//_/-}-a$i"
+    incarnation="${scenario_token}-a${i}-${RUN_ID}"
+    pod_names+=("$pod")
+    render_pod "$pod" "a$i" "$i" "$service" "allocation-$i" "$incarnation" | kube apply -f -
+  done
+  mark_stage "$scenario" cluster CREATED
+
+  wait_for_server "$service" "$dir" || { capture_cluster "$dir"; die "$scenario server did not become healthy"; }
+  verify_pod_images "$dir" || { capture_cluster "$dir"; die "$scenario pods did not run the expected image digest"; }
+  api GET /is_scaling_elastic_ep "" "$dir/state-initial.json"
+  jq -e --arg runtime "$(jq -r '.runtime_instance_id' "$dir/state-initial.json")" '
+    ($runtime | length) > 0 and .allocation_width == 2 and .effective_ep_size == 6
+  ' "$dir/state-initial.json" >/dev/null || die "$scenario runtime topology is not 3x2 allocations"
+  generate "$dir/baseline.json" || die "$scenario baseline inference failed"
+  mark_stage "$scenario" baseline PASSED
+
+  local runtime generation target_pod old_incarnation operation replacement_incarnation membership_epoch
+  runtime="$(jq -r '.runtime_instance_id' "$dir/state-initial.json")"
+  generation="$(jq -r '.topology_generation' "$dir/state-initial.json")"
+  target_pod="${pod_names[$target_index]}"
+  old_incarnation="$(kube -n "$CURRENT_NAMESPACE" get pod "$target_pod" -o jsonpath='{.metadata.uid}')"
+  operation="${scenario_token}-recover-${RUN_ID}"
+  replacement_incarnation="${scenario_token}-replacement-${RUN_ID}"
+  membership_epoch="$(date +%s)"
+
+  IMPLEMENTATION_PHASE=true
+  if [[ "$mode" == m1 ]]; then
+    kube -n "$CURRENT_NAMESPACE" delete pod "$target_pod" --wait=false > "$dir/fault.txt"
+    mark_stage "$scenario" fault INJECTED "complete allocation deleted"
+  else
+    kube -n "$CURRENT_NAMESPACE" exec "$target_pod" -- \
+      python /usr/local/bin/inject-partial-gpu-rank-failure --local-gpu-index 0 --signal KILL \
+      > "$dir/fault.txt" 2>&1
+    mark_stage "$scenario" fault INJECTED "one local GPU rank killed"
+  fi
+
+  # Drive a forward so NIXL observes the fault, then require the retained fault state.
+  api POST /generate \
+    '{"text":"fault observation probe","sampling_params":{"temperature":0,"max_new_tokens":4}}' \
+    "$dir/fault-probe.json" >/dev/null 2>&1 || true
+  wait_state '.is_scaling_elastic_ep == true' "$dir/state-faulted.json" || \
+    { capture_cluster "$dir"; die "$scenario fault was not observed"; }
+
+  if [[ "$mode" == m2 ]]; then
+    local retire_body
+    retire_body="$(jq -nc \
+      --arg runtime "$runtime" --arg operation "retire-$operation" \
+      --arg allocation "allocation-$target_index" --arg failed "$old_incarnation" \
+      --argjson generation "$generation" --argjson offset "$target_offset" \
+      '{runtime_instance_id:$runtime,operation_id:$operation,allocation_id:$allocation,failed_allocation_incarnation:$failed,topology_generation:$generation,rank_offset:$offset,rank_count:2}')"
+    api POST /retire_elastic_ep_allocation "$retire_body" "$dir/retire-response.json" || \
+      { capture_cluster "$dir"; die "$scenario retirement request failed"; }
+    wait_state ".scale_phase == \"serving_degraded\" and (.safe_to_terminate_ranks | sort) == [$target_offset,$((target_offset + 1))]" \
+      "$dir/state-retired.json" || { capture_cluster "$dir"; die "$scenario did not publish the complete safe range"; }
+    generation="$(jq -r '.topology_generation' "$dir/state-retired.json")"
+    kube -n "$CURRENT_NAMESPACE" delete pod "$target_pod" --wait=false > "$dir/terminate-safe-allocation.txt"
+    mark_stage "$scenario" retirement PASSED "safe range [$target_offset,$((target_offset + 2)))"
+  fi
+
+  local observe_body recover_body replacement_pod
+  observe_body="$(jq -nc \
+    --arg runtime "$runtime" --arg allocation "allocation-$target_index" \
+    --arg failed "$old_incarnation" --argjson generation "$generation" \
+    --argjson offset "$target_offset" --argjson epoch "$membership_epoch" \
+    '{runtime_instance_id:$runtime,topology_generation:$generation,allocation_id:$allocation,rank_offset:$offset,rank_count:2,failed_allocation_incarnation:$failed,membership_epoch:$epoch}')"
+  api POST /observe_elastic_ep_allocation "$observe_body" "$dir/observe-response.json" || \
+    { capture_cluster "$dir"; die "$scenario membership observation failed"; }
+
+  recover_body="$(jq -nc \
+    --arg runtime "$runtime" --arg operation "$operation" \
+    --arg allocation "allocation-$target_index" --arg failed "$old_incarnation" \
+    --arg replacement "$replacement_incarnation" --argjson generation "$generation" \
+    --argjson offset "$target_offset" \
+    '{runtime_instance_id:$runtime,operation_id:$operation,allocation_id:$allocation,failed_allocation_incarnation:$failed,replacement_allocation_incarnation:$replacement,topology_generation:$generation,rank_offset:$offset,rank_count:2}')"
+  api POST /recover_elastic_ep_allocation "$recover_body" "$dir/recover-response.json" || \
+    { capture_cluster "$dir"; die "$scenario recovery authorization failed"; }
+
+  replacement_pod="${scenario_token//_/-}-replacement"
+  render_pod "$replacement_pod" replacement 0 "$service" "allocation-$target_index" \
+    "$replacement_incarnation" recover "$target_offset" | kube apply -f -
+  mark_stage "$scenario" replacement CREATED "$replacement_pod"
+
+  wait_recovery_ready "$runtime" "$operation" "$dir/recovery-final.json" || \
+    { capture_cluster "$dir"; die "$scenario recovery did not reach READY"; }
+  generate "$dir/recovered.json" || { capture_cluster "$dir"; die "$scenario recovered inference failed"; }
+  jq -e --slurpfile before "$dir/baseline.json" '.text == $before[0].text' "$dir/recovered.json" >/dev/null || \
+    { capture_cluster "$dir"; die "$scenario recovered output differs from baseline"; }
+  capture_cluster "$dir"
+  mark_stage "$scenario" recovery PASSED "READY and output parity"
+  printf '%s\tYES\t%s\n' "$scenario" 'READY, safe membership, and output parity' >> "$RESULTS_FILE"
+  cleanup_namespace
+  CURRENT_NAMESPACE=""
+  IMPLEMENTATION_PHASE=false
+}
+
+main() {
+  validate_inputs
+  IFS=',' read -r -a selected <<< "$SCENARIOS"
+  local scenario
+  for scenario in "${selected[@]}"; do
+    scenario="${scenario//[[:space:]]/}"
+    [[ -n "$scenario" ]] || continue
+    if awk -F '\t' -v s="$scenario" '$1 == s && $2 == "YES" {found=1} END {exit !found}' "$RESULTS_FILE"; then
+      mark_stage "$scenario" resume SKIPPED "already passed in RESULTS_FILE"
+      continue
+    fi
+    run_scenario "$scenario"
+  done
+  VERDICT="YES"
+  VERDICT_REASON="all selected scenarios passed"
+}
+
+main "$@"
