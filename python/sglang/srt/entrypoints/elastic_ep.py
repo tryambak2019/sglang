@@ -210,6 +210,52 @@ async def recover_elastic_ep_allocation(raw_request: Request):
     return ORJSONResponse(payload, status_code=HTTPStatus.ACCEPTED)
 
 
+@router.post("/retire_elastic_ep_allocation")
+async def retire_elastic_ep_allocation(raw_request: Request):
+    """Drain live siblings so a partially failed allocation can be recovered."""
+    try:
+        body = await _json_object(raw_request)
+        from sglang.srt.managers.io_struct import (
+            RetireElasticEPAllocationReqInput,
+        )
+
+        request = RetireElasticEPAllocationReqInput(
+            runtime_instance_id=_identity(body, "runtime_instance_id"),
+            operation_id=_identity(body, "operation_id"),
+            allocation_id=_identity(body, "allocation_id"),
+            failed_allocation_incarnation=_identity(
+                body, "failed_allocation_incarnation"
+            ),
+            topology_generation=_integer(body, "topology_generation"),
+            rank_offset=_integer(body, "rank_offset", minimum=1),
+            rank_count=_integer(body, "rank_count", minimum=1),
+        )
+    except ValueError as exc:
+        return ORJSONResponse(
+            {"error": str(exc)},
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    if get_exec().moe.elastic_ep_backend != "mooncake":
+        return ORJSONResponse(
+            {"error": "allocation retirement requires elastic EP Mooncake"},
+            status_code=HTTPStatus.NOT_FOUND,
+        )
+    from sglang.srt.entrypoints.http_server import _global_state
+
+    result = await _global_state.tokenizer_manager.retire_elastic_ep_allocation(request)
+    payload = {
+        "message": result.message,
+        "operation_id": result.operation_id,
+        "retirement_phase": result.retirement_phase,
+        "live_retiree_ranks": result.live_retiree_ranks,
+        "safe_to_terminate_ranks": result.safe_to_terminate_ranks,
+    }
+    if not result.accepted:
+        payload["error"] = result.message
+        return ORJSONResponse(payload, status_code=HTTPStatus.CONFLICT)
+    return ORJSONResponse(payload, status_code=HTTPStatus.ACCEPTED)
+
+
 @router.get("/elastic_ep_recovery/{operation_id}")
 async def get_elastic_ep_recovery(operation_id: str, runtime_instance_id: str):
     """Return retained operation state, including after observer restart."""

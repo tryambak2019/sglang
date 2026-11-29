@@ -208,6 +208,8 @@ from sglang.srt.managers.io_struct import (
     RemoveExternalCorpusReqInput,
     RemoveExternalCorpusReqOutput,
     ResumeMemoryOccupationReqInput,
+    RetireElasticEPAllocationReqInput,
+    RetireElasticEPAllocationReqOutput,
     RpcReqInput,
     RpcReqOutput,
     ScaleElasticEPReqInput,
@@ -2153,6 +2155,10 @@ class Scheduler(
                 (
                     RecoverElasticEPAllocationReqInput,
                     self.handle_recover_elastic_ep_allocation,
+                ),
+                (
+                    RetireElasticEPAllocationReqInput,
+                    self.handle_retire_elastic_ep_allocation,
                 ),
                 (
                     GetElasticEPRecoveryReqInput,
@@ -7354,6 +7360,118 @@ class Scheduler(
                 phase=(retained.phase.value if retained is not None else "idle"),
                 terminal=retained.is_terminal if retained is not None else True,
             )
+
+    def handle_retire_elastic_ep_allocation(
+        self, recv_req: RetireElasticEPAllocationReqInput
+    ) -> RetireElasticEPAllocationReqOutput:
+        """Queue #33111's drain FSM for an exact partially failed allocation."""
+        from sglang.srt.elastic_ep.allocation_recovery import RecoveryRange
+        from sglang.srt.elastic_ep.allocation_replacement import (
+            AllocationRetirementPlan,
+        )
+        from sglang.srt.elastic_ep.elastic_ep import (
+            ElasticEPStateManager,
+            assert_shrink_supported,
+        )
+        from sglang.srt.elastic_ep.runtime_topology import get_runtime_topology
+
+        responder_rank = get_parallel().dp_rank
+        if responder_rank is None:
+            responder_rank = 0
+
+        def output(
+            accepted: bool,
+            message: str,
+            *,
+            phase: str = "idle",
+            live_retirees: list[int] | None = None,
+            safe: list[int] | None = None,
+        ) -> RetireElasticEPAllocationReqOutput:
+            return RetireElasticEPAllocationReqOutput(
+                accepted=accepted,
+                message=message,
+                operation_id=recv_req.operation_id,
+                responder_rank=responder_rank,
+                retirement_phase=phase,
+                live_retiree_ranks=live_retirees or [],
+                safe_to_terminate_ranks=safe or [],
+            )
+
+        try:
+            assert_shrink_supported()
+            topology = get_runtime_topology()
+            if topology is None:
+                raise RuntimeError(
+                    "Elastic EP runtime topology has not been published."
+                )
+            if recv_req.runtime_instance_id != topology.runtime_instance_id:
+                raise RuntimeError("Retirement runtime instance is stale.")
+            if recv_req.topology_generation != topology.topology_generation:
+                raise RuntimeError("Retirement topology generation is stale.")
+            rank_range = RecoveryRange(recv_req.rank_offset, recv_req.rank_count)
+            rank_range.validate(max_committed_ep_size=topology.max_committed_ep_size)
+            if rank_range.rank_count != topology.allocation_width:
+                raise RuntimeError(
+                    "Retirement must cover exactly one allocation width."
+                )
+            if rank_range.rank_offset % topology.allocation_width:
+                raise RuntimeError("Retirement range is not allocation-aligned.")
+
+            state = ElasticEPStateManager.instance()
+            if state is None or state.active_ranks_cpu is None:
+                raise RuntimeError("Elastic EP active-rank state is unavailable.")
+            active = {
+                rank
+                for rank in range(topology.effective_ep_size)
+                if bool(state.active_ranks_cpu[rank])
+            }
+            unavailable = set(range(topology.effective_ep_size)) - active
+            target = set(rank_range.ranks)
+            live_target = active & target
+            if (
+                not live_target
+                and state.retirement_operation_id == recv_req.operation_id
+            ):
+                return output(
+                    True,
+                    "Allocation retirement already committed; invoke recovery.",
+                    phase="committed",
+                    safe=sorted(target),
+                )
+            plan = AllocationRetirementPlan.build(
+                rank_range=rank_range,
+                unavailable_ranks=unavailable,
+                active_ranks=active,
+                committed_width=topology.effective_ep_size,
+            )
+            if set(recv_req.live_retiree_ranks) != set(plan.live_retirees):
+                raise RuntimeError(
+                    "Requested live retiree set differs from frozen membership."
+                )
+            if set(recv_req.survivor_ranks) != set(plan.survivors):
+                raise RuntimeError(
+                    "Requested survivor set differs from frozen membership."
+                )
+            if responder_rank not in plan.barrier_participants:
+                raise RuntimeError(
+                    "An unavailable member cannot acknowledge retirement."
+                )
+            if not ElasticEPStateManager.request_selected_retirement(
+                operation_id=recv_req.operation_id,
+                retire_ranks=rank_range.ranks,
+                live_retire_ranks=plan.live_retirees,
+            ):
+                raise RuntimeError(
+                    "A different Elastic EP membership operation is already pending."
+                )
+            return output(
+                True,
+                "Allocation retirement queued on the frozen live cohort.",
+                phase=state.scale_phase,
+                live_retirees=sorted(plan.live_retirees),
+            )
+        except (RuntimeError, ValueError, IndexError) as exc:
+            return output(False, str(exc), phase="failed")
 
     def handle_scale_elastic_ep(
         self, recv_req: ScaleElasticEPReqInput

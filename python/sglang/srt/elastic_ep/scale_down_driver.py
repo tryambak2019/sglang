@@ -101,6 +101,7 @@ def advance_scale_down(
     my_global_rank: int,
     scale_timeout: float,
     fail_scale: Callable[[str, int], None],
+    ranks_to_retire: Optional[list[int]] = None,
 ) -> Optional[ScaleDownStateMachine]:
     """Step the shrink one tick; returns the machine to keep, or None once terminal."""
     # Past the NIXL arrival, abandoning would drop cleanup and finalize after the flip.
@@ -115,7 +116,11 @@ def advance_scale_down(
         return None
 
     if sm is None:
-        ranks_to_retire = list(range(pending_size, effective_size))
+        ranks_to_retire = (
+            list(range(pending_size, effective_size))
+            if ranks_to_retire is None
+            else list(ranks_to_retire)
+        )
         sm = ScaleDownStateMachine(
             is_retiree=my_global_rank in ranks_to_retire,
             target_size=pending_size,
