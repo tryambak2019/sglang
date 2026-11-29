@@ -7097,6 +7097,15 @@ class Scheduler(
                 recv_req.runtime_instance_id,
                 recv_req.operation_id,
             )
+            if state.phase.value == "ready":
+                from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+
+                elastic_state = ElasticEPStateManager.instance()
+                if (
+                    elastic_state is not None
+                    and elastic_state.recovery_operation_id == recv_req.operation_id
+                ):
+                    elastic_state.recovery_operation_id = None
             return WarmupElasticEPRecoveryReqOutput(
                 success=True,
                 message="Correlated internal recovery forward completed.",
