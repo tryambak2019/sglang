@@ -45,6 +45,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
     _lowest_survivor,
+    await_retirees_departed,
     clear_expert_map_inbox,
     clear_recover_cohort,
     cohort_vote_via_store,
@@ -53,6 +54,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
     join_faulted_rank_process_groups,
     join_process_groups,
     join_scale_process_group,
+    live_cohort_size,
     maybe_rebalance_after_rank_fault,
     mooncake_world_settle_probe,
     register_recover_cohort,
@@ -2715,6 +2717,11 @@ class ModelRunner:
         effective_size = ElasticEPStateManager.get_effective_ep_size()
         pending_size = ElasticEPStateManager.get_pending_ep_size()
 
+        # Milestone 2 deliberately turns a partial fault into a complete
+        # allocation retirement. Bare-fault recovery must not race that drain.
+        if state is not None and state.pending_retire_ranks:
+            return
+
         if pending_size is None:
             if (
                 state is not None
@@ -2912,28 +2919,77 @@ class ModelRunner:
     def maybe_retire_ep_ranks(self, is_idle: Optional[Callable] = None) -> None:
         """Advance a Mooncake-native scale-down one step, from tick_elastic_scale only so
         every backend shares one stage cadence."""
-        if (
-            self.server_args.elastic_ep_backend != "mooncake"
-            or not ElasticEPStateManager.is_shrink_pending()
+        selected = ElasticEPStateManager.is_selected_retirement_pending()
+        if self.server_args.elastic_ep_backend != "mooncake" or not (
+            ElasticEPStateManager.is_shrink_pending() or selected
         ):
             return
+        state = ElasticEPStateManager.instance()
+        effective_size = ElasticEPStateManager.get_effective_ep_size()
+        if selected:
+            ranks_to_retire = list(state.pending_retire_ranks)
+            pending_size = effective_size
+            finalize = self._finalize_selected_retirement
+
+            def fail(error: str, _effective_size: int) -> None:
+                ElasticEPStateManager.fail_selected_retirement(error)
+                reset_barriers_after_failure()
+                if self._elastic_global_rank() == 0:
+                    logger.error("[Elastic EP] selected retirement failed: %s", error)
+
+        else:
+            ranks_to_retire = None
+            pending_size = ElasticEPStateManager.get_pending_ep_size()
+            finalize = self._finalize_scale_down
+            fail = self._fail_scale
         self._scale_down_sm = advance_scale_down(
             sm=getattr(self, "_scale_down_sm", None),
             driver=ScaleDownDriver(
-                self._finalize_scale_down,
+                finalize,
                 lambda: retire_and_exit(
                     my_global_rank=self._elastic_global_rank(),
                     park_hook=self.elastic_park_hook,
                 ),
                 is_idle,
             ),
-            pending_size=ElasticEPStateManager.get_pending_ep_size(),
-            effective_size=ElasticEPStateManager.get_effective_ep_size(),
-            pending_since=ElasticEPStateManager.instance().pending_since,
+            pending_size=pending_size,
+            effective_size=effective_size,
+            pending_since=state.pending_since,
             my_global_rank=self._elastic_global_rank(),
             scale_timeout=self.server_args.elastic_ep_scale_timeout,
-            fail_scale=self._fail_scale,
+            fail_scale=fail,
+            ranks_to_retire=ranks_to_retire,
         )
+
+    def _finalize_selected_retirement(
+        self, ranks_to_retire: list[int], target_size: int, effective_size: int
+    ) -> None:
+        """Commit an arbitrary inactive range without renumbering higher ranks."""
+        await_retirees_departed(ranks_to_retire)
+        ElasticEPStateManager.mark_phase("reconfiguring")
+        if self.eplb_manager is not None:
+            self.eplb_manager.reset_generator()
+            rebalance = self.eplb_manager.rebalance()
+            for _ in rebalance:
+                pass
+        self.maybe_init_lplb_solvers()
+        self._reinit_expert_distribution_recorder()
+        ElasticEPStateManager.commit_selected_retirement()
+        self._elastic_scale_ready_barrier(
+            target_size=live_cohort_size(),
+            log_tag="SELECTED_RETIREMENT",
+        )
+        self._rearm_eplb_after_elastic_scale()
+        self.forward_pass_id = 0
+        if self._elastic_global_rank() == 0:
+            from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
+
+            self._pending_elastic_scale_update = ElasticScaleUpdateReq(
+                success=True,
+                effective_ep_size=effective_size,
+                direction="selected_retirement",
+                retired_ranks=list(ranks_to_retire),
+            )
 
     def _reload_relabelled_expert_weights(self, layers: dict[int, list[int]]) -> None:
         """Fetch weights for logicals whose slot does not hold them yet."""

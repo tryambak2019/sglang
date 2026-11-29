@@ -122,6 +122,8 @@ from sglang.srt.managers.io_struct import (
     RecoverElasticEPAllocationReqInput,
     RecoverElasticEPAllocationReqOutput,
     RequestOutputStats,
+    RetireElasticEPAllocationReqInput,
+    RetireElasticEPAllocationReqOutput,
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
     SessionParams,
@@ -4541,6 +4543,99 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 task.add_done_callback(self._elastic_recovery_tasks.discard)
             return authorized[0]
 
+    async def retire_elastic_ep_allocation(
+        self, obj: RetireElasticEPAllocationReqInput
+    ) -> RetireElasticEPAllocationReqOutput:
+        """Drain the live siblings of one partially unavailable allocation."""
+        async with self._elastic_recovery_lock:
+            if self.attn_replica_size != 1:
+                return RetireElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message="Allocation retirement currently requires attention TP1.",
+                    operation_id=obj.operation_id,
+                )
+            target = set(range(obj.rank_offset, obj.rank_offset + obj.rank_count))
+            if (
+                not target
+                or min(target) <= 0
+                or max(target) >= len(self.elastic_active_rank_status)
+            ):
+                return RetireElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message="Retirement requires a valid non-primary allocation range.",
+                    operation_id=obj.operation_id,
+                )
+            active = {
+                rank
+                for rank, is_active in enumerate(self.elastic_active_rank_status)
+                if is_active
+            }
+            unavailable = set(range(len(self.elastic_active_rank_status))) - active
+            unavailable_target = unavailable & target
+            live_retirees = active & target
+            unavailable_outside = unavailable - target
+            if unavailable_outside:
+                return RetireElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message=(
+                        "Cannot retire this allocation while ranks are unavailable "
+                        f"outside it: {sorted(unavailable_outside)}."
+                    ),
+                    operation_id=obj.operation_id,
+                )
+            if not unavailable_target or not live_retirees:
+                return RetireElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message=(
+                        "Milestone 2 requires both unavailable and live members in "
+                        "the selected allocation."
+                    ),
+                    operation_id=obj.operation_id,
+                )
+            survivors = active - target
+            if 0 not in survivors:
+                return RetireElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message="Retirement requires the primary/control rank to survive.",
+                    operation_id=obj.operation_id,
+                )
+
+            request = RetireElasticEPAllocationReqInput(
+                runtime_instance_id=obj.runtime_instance_id,
+                operation_id=obj.operation_id,
+                allocation_id=obj.allocation_id,
+                failed_allocation_incarnation=obj.failed_allocation_incarnation,
+                topology_generation=obj.topology_generation,
+                rank_offset=obj.rank_offset,
+                rank_count=obj.rank_count,
+                survivor_ranks=sorted(survivors),
+                live_retiree_ranks=sorted(live_retirees),
+            )
+            self._elastic_recovery_pause_event.clear()
+            self.auto_create_handle_loop()
+            try:
+                replies = await asyncio.wait_for(
+                    self.retire_elastic_ep_allocation_communicator(
+                        request, expected_senders=active
+                    ),
+                    timeout=self.server_args.elastic_ep_scale_timeout,
+                )
+            except TimeoutError:
+                return RetireElasticEPAllocationReqOutput(
+                    accepted=False,
+                    message="Timed out waiting for the exact live retirement cohort.",
+                    operation_id=obj.operation_id,
+                    retirement_phase="draining",
+                    live_retiree_ranks=sorted(live_retirees),
+                )
+            rejected = next((reply for reply in replies if not reply.accepted), None)
+            if rejected is not None:
+                return rejected
+            self.elastic_operation_id = obj.operation_id
+            self.elastic_scale_phase = "selected_retirement"
+            self.elastic_retired_ranks = []
+            return replies[0]
+
     async def _drive_elastic_recovery_warmup(
         self,
         *,
@@ -4720,6 +4815,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # single control-plane authority for advancing retained topology too.
         commit_runtime_topology(msg.effective_ep_size)
         self._dispatch_to_scheduler(msg)
+        if msg.direction == "selected_retirement":
+            for rank in msg.retired_ranks:
+                if rank < len(self.elastic_active_rank_status):
+                    self.elastic_active_rank_status[rank] = False
+            self.elastic_pending_ep_size = None
+            self.elastic_scale_phase = "serving_degraded"
+            self.elastic_last_error = None
+            self.elastic_retired_ranks = list(msg.retired_ranks)
+            # Keep user admission closed. The controller can now fence/terminate
+            # the complete range and invoke Milestone 1 with the new generation.
+            return
         self.elastic_worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size
         )
@@ -4777,13 +4883,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # Safe only once the survivors committed; empty mid-scale.
             "safe_to_terminate_ranks": (
                 list(self.elastic_retired_ranks)
-                if settled and self.elastic_scale_phase == "serving_shrunk"
+                if settled
+                and self.elastic_scale_phase in ("serving_shrunk", "serving_degraded")
                 else []
             ),
             "recovery_capabilities": {
                 "allocation_range_recovery": True,
-                "partial_allocation_retirement": False,
-                "non_tail_selected_retirement": False,
+                "partial_allocation_retirement": True,
+                "non_tail_selected_retirement": True,
                 "supported_attention_tp_sizes": [1],
                 "supported_backends": ["mooncake"],
             },

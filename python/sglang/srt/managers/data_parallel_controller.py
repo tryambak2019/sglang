@@ -46,6 +46,7 @@ from sglang.srt.managers.io_struct import (
     ElasticDrainClearReq,
     ElasticScaleUpdateReq,
     ProfileReq,
+    RetireElasticEPAllocationReqInput,
     ScaleElasticEPReqInput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
@@ -371,11 +372,21 @@ class DataParallelController:
                 slot for slot in self._active_workers if slot >= obj.new_ep_size
             }
 
+    def _dispatch_elastic_retirement_request(
+        self, obj: RetireElasticEPAllocationReqInput
+    ) -> None:
+        """Forward selected retirement, then stop routing to its live siblings."""
+        self.send_control_message(obj)
+        self._draining_slots.update(obj.live_retiree_ranks)
+
     def _dispatch_elastic_scale_update(self, msg: ElasticScaleUpdateReq) -> None:
         # Terminal either way: the slots are gone, or the shrink failed and they stay.
         self._draining_slots = set()
         # A failure reaches here only when ranks departed; it carries their slots.
-        if msg.direction == "shrink":
+        if msg.direction == "selected_retirement":
+            for slot in msg.retired_ranks:
+                self.remove_elastic_workers(slot, 1)
+        elif msg.direction == "shrink":
             self.remove_elastic_workers(msg.slot_offset, msg.slot_count)
         else:
             self.add_elastic_workers(msg.slot_offset, msg.slot_count)
@@ -472,6 +483,10 @@ class DataParallelController:
                 (ElasticScaleUpdateReq, self._dispatch_elastic_scale_update),
                 (ElasticDrainClearReq, lambda _: self._draining_slots.clear()),
                 (ScaleElasticEPReqInput, self._dispatch_elastic_scale_request),
+                (
+                    RetireElasticEPAllocationReqInput,
+                    self._dispatch_elastic_retirement_request,
+                ),
             ]
         )
         self._request_dispatcher.add_fallback_fn(self.send_control_message)

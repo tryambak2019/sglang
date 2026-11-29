@@ -2595,6 +2595,9 @@ class ElasticScaleUpdateReq(BaseReq, kw_only=True):
     slot_count: int = 0
     direction: str = "grow"  # "grow" adds DPC routing slots; "shrink" removes them.
     error: Optional[str] = None
+    # Selected retirement preserves the physical width and can contain a non-tail
+    # range, so offset/count cannot represent its routing update.
+    retired_ranks: List[int] = []
 
 
 class ElasticDrainClearReq(BaseReq, kw_only=True):
@@ -2660,6 +2663,30 @@ class RecoverElasticEPAllocationReqOutput(BaseReq, kw_only=True):
     responder_rank: Optional[int] = None
     recovery_phase: str = "idle"
     terminal: bool = False
+
+
+class RetireElasticEPAllocationReqInput(BaseReq, kw_only=True):
+    """Retire the remaining live members of one partially failed allocation."""
+
+    runtime_instance_id: str
+    operation_id: str
+    allocation_id: str
+    failed_allocation_incarnation: str
+    topology_generation: int
+    rank_offset: int
+    rank_count: int
+    survivor_ranks: List[int] = []
+    live_retiree_ranks: List[int] = []
+
+
+class RetireElasticEPAllocationReqOutput(BaseReq, kw_only=True):
+    accepted: bool
+    message: str
+    operation_id: str
+    responder_rank: Optional[int] = None
+    retirement_phase: str = "idle"
+    live_retiree_ranks: List[int] = []
+    safe_to_terminate_ranks: List[int] = []
 
 
 class GetElasticEPRecoveryReqInput(BaseReq, kw_only=True):

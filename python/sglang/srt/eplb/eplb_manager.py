@@ -115,10 +115,17 @@ class EPLBManager:
             return
         is_post_scale_rebalance = elastic_state is not None and elastic_state.has_scaled
         # A failed later scale leaves the previously committed world serving.
-        if is_post_scale_rebalance and (
-            elastic_state.pending_ep_size is not None
-            or elastic_state.scale_phase
-            not in ("serving_expanded", "serving_shrunk", "failed")
+        if (
+            is_post_scale_rebalance
+            and (
+                elastic_state.pending_ep_size is not None
+                or elastic_state.scale_phase
+                not in ("serving_expanded", "serving_shrunk", "failed")
+            )
+            and not (
+                elastic_state.pending_retire_ranks
+                and elastic_state.scale_phase == "reconfiguring"
+            )
         ):
             return
 

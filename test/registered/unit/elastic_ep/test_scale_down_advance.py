@@ -41,6 +41,22 @@ def advance(sm, driver, failures=None, *, timed_out=False):
 
 
 class TestAdvanceScaleDown(CustomTestCase):
+    def test_explicit_non_tail_retirees_are_preserved(self):
+        sm = advance_scale_down(
+            sm=None,
+            driver=RecordingDriver(),
+            pending_size=EFFECTIVE_SIZE,
+            effective_size=EFFECTIVE_SIZE,
+            pending_since=time.monotonic(),
+            my_global_rank=SURVIVOR_RANK,
+            scale_timeout=60.0,
+            fail_scale=lambda *_: None,
+            ranks_to_retire=[1, 3],
+        )
+        self.assertEqual(sm.ranks_to_retire, [1, 3])
+        self.assertEqual(sm.target_size, EFFECTIVE_SIZE)
+        self.assertFalse(sm.is_retiree)
+
     def test_hands_back_the_same_machine_until_it_is_terminal(self):
         driver = RecordingDriver()
         sm = advance(None, driver)

@@ -152,6 +152,11 @@ class ElasticEPState:
     warmup_deadline: Optional[float] = None
     runtime_instance_id: Optional[str] = None
     recovery_operation_id: Optional[str] = None
+    # Milestone 2: an allocation-atomic retirement keeps the committed width and
+    # clears selected mask bits, including a non-tail hole.
+    retirement_operation_id: Optional[str] = None
+    pending_retire_ranks: List[int] = field(default_factory=list)
+    pending_live_retire_ranks: List[int] = field(default_factory=list)
 
     def is_active_equal_last(self) -> bool:
         return torch.equal(self.active_ranks, self.last_active_ranks)
@@ -336,6 +341,66 @@ class ElasticEPStateManager:
         return True
 
     @classmethod
+    def request_selected_retirement(
+        cls,
+        *,
+        operation_id: str,
+        retire_ranks: Sequence[int],
+        live_retire_ranks: Sequence[int],
+    ) -> bool:
+        """Queue one exact allocation range without changing its native width."""
+        inst = cls._instance
+        if inst is None or inst.pending_ep_size is not None:
+            return False
+        retire = sorted(set(retire_ranks))
+        live = sorted(set(live_retire_ranks))
+        if not retire or not live or not set(live).issubset(retire):
+            return False
+        if inst.pending_retire_ranks:
+            return (
+                inst.retirement_operation_id == operation_id
+                and inst.pending_retire_ranks == retire
+                and inst.pending_live_retire_ranks == live
+            )
+        inst.retirement_operation_id = operation_id
+        inst.pending_retire_ranks = retire
+        inst.pending_live_retire_ranks = live
+        inst.scale_phase = "selected_retirement"
+        inst.last_error = None
+        inst.pending_since = time.monotonic()
+        return True
+
+    @classmethod
+    def is_selected_retirement_pending(cls) -> bool:
+        inst = cls._instance
+        return inst is not None and bool(inst.pending_retire_ranks)
+
+    @classmethod
+    def commit_selected_retirement(cls) -> None:
+        inst = cls._instance
+        if inst is None or not inst.pending_retire_ranks:
+            return
+        inst.pending_retire_ranks = []
+        inst.pending_live_retire_ranks = []
+        inst.scale_phase = "serving_degraded"
+        inst.last_error = None
+        inst.pending_since = None
+        inst.has_scaled = True
+        # Deliberately do not reset: selected native identities remain inactive
+        # until Milestone 1 readmits the exact allocation range.
+
+    @classmethod
+    def fail_selected_retirement(cls, error: str) -> None:
+        inst = cls._instance
+        if inst is None:
+            return
+        inst.pending_retire_ranks = []
+        inst.pending_live_retire_ranks = []
+        inst.scale_phase = "failed"
+        inst.last_error = error
+        inst.pending_since = None
+
+    @classmethod
     def begin_scale(cls) -> bool:
         inst = cls._instance
         if (
@@ -362,7 +427,9 @@ class ElasticEPStateManager:
     @classmethod
     def mark_phase(cls, phase: str) -> None:
         inst = cls._instance
-        if inst is not None and inst.pending_ep_size is not None:
+        if inst is not None and (
+            inst.pending_ep_size is not None or inst.pending_retire_ranks
+        ):
             inst.scale_phase = phase
 
     @classmethod
@@ -536,7 +603,11 @@ class ElasticEPStateManager:
         if inst is None or inst.active_ranks_cpu is None:
             return False
         # warming_up: a grown cohort is slow until the joiner warms (see settle_warmup).
-        if inst.pending_ep_size is not None or inst.scale_phase == "warming_up":
+        if (
+            inst.pending_ep_size is not None
+            or inst.pending_retire_ranks
+            or inst.scale_phase == "warming_up"
+        ):
             return True
         missing = cls.get_inactive_ranks()
         if not missing:
@@ -787,8 +858,8 @@ def _store_or_none(what: Optional[str] = None):
 
 
 def _barrier_target_from_effective_ep() -> int:
-    """Retire barrier target: the pre-shrink effective_ep_size (chained 4->3->2)."""
-    return ElasticEPStateManager.instance().effective_ep_size
+    """Retire barrier target is the exact live cohort, excluding prior faults."""
+    return live_cohort_size()
 
 
 def _post_retire_barrier(ns: str) -> _BarrierHandle:
