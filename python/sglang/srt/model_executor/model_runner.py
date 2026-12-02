@@ -2725,7 +2725,7 @@ class ModelRunner:
         effective_size = ElasticEPStateManager.get_effective_ep_size()
         pending_size = ElasticEPStateManager.get_pending_ep_size()
 
-        # Milestone 2 deliberately turns a partial fault into a complete
+        # Allocation-atomic replacement turns a partial fault into a complete
         # allocation retirement. Bare-fault recovery must not race that drain.
         if state is not None and state.pending_retire_ranks:
             return

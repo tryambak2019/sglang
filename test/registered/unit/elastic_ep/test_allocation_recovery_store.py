@@ -185,6 +185,20 @@ class TestRecoveryOperationStore(unittest.TestCase):
             frozenset({4, 5}),
         )
 
+    def test_registration_and_transitions_emit_correlated_logs(self):
+        logger_name = "sglang.srt.elastic_ep.allocation_recovery_store"
+        with self.assertLogs(logger_name, level="INFO") as captured:
+            state = register_recovery_operation(_operation(), _context())
+            state.authorize(survivor_ranks={0, 1, 2, 3, 6, 7})
+            persist_recovery_state(state)
+
+        rendered = "\n".join(captured.output)
+        self.assertIn("operation=recover-a2", rendered)
+        self.assertIn("allocation=allocation-2", rendered)
+        self.assertIn("range=[4,6)", rendered)
+        self.assertIn("phase=unregistered->observed_unavailable", rendered)
+        self.assertIn("phase=observed_unavailable->authorized", rendered)
+
     def test_transition_skip_is_rejected(self):
         state = register_recovery_operation(_operation(), _context())
         state.authorize()

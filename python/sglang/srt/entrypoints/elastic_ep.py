@@ -288,11 +288,23 @@ async def get_elastic_ep_recovery(operation_id: str, runtime_instance_id: str):
             "operation_id": result.operation_id,
             "recovery_phase": result.recovery_phase,
             "terminal": result.terminal,
+            "recovery_succeeded": result.recovery_phase == "ready",
             "last_error": result.last_error,
             "admitted_ranks": result.admitted_ranks,
             "committed_ranks": result.committed_ranks,
             "ready_ranks": result.ready_ranks,
             "survivor_ranks": result.survivor_ranks,
+            "runtime_instance_id": result.runtime_instance_id,
+            "allocation_id": result.allocation_id,
+            "failed_allocation_incarnation": (result.failed_allocation_incarnation),
+            "replacement_allocation_incarnation": (
+                result.replacement_allocation_incarnation
+            ),
+            "topology_generation": result.topology_generation,
+            "committed_topology_generation": (result.committed_topology_generation),
+            "rank_offset": result.rank_offset,
+            "rank_count": result.rank_count,
+            "warmup_correlation_id": result.warmup_correlation_id,
         }
     )
 

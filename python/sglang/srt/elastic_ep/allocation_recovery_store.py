@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import quote
@@ -19,6 +20,37 @@ _OPERATION_PREFIX = "elastic_ep/allocation_recovery/operation"
 _RANGE_PREFIX = "elastic_ep/allocation_recovery/range"
 _REPLACEMENT_PREFIX = "elastic_ep/allocation_recovery/replacement"
 _ACK_PREFIX = "elastic_ep/allocation_recovery/ack"
+
+logger = logging.getLogger(__name__)
+
+
+def _log_transition(
+    previous_phase: str | None,
+    state: AllocationRecoveryState,
+) -> None:
+    operation = state.operation
+    logger.info(
+        "[Elastic EP][allocation-recovery] runtime=%s operation=%s "
+        "allocation=%s failed_incarnation=%s replacement_incarnation=%s "
+        "range=[%d,%d) generation=%d committed_generation=%s phase=%s->%s "
+        "survivors=%s admitted=%s committed=%s ready=%s error=%r",
+        operation.runtime_instance_id,
+        operation.operation_id,
+        operation.allocation_id,
+        operation.failed_allocation_incarnation,
+        operation.replacement_allocation_incarnation,
+        operation.rank_range.rank_offset,
+        operation.rank_range.end,
+        operation.topology_generation,
+        state.committed_topology_generation,
+        previous_phase or "unregistered",
+        state.phase.value,
+        sorted(state.survivor_ranks),
+        sorted(state.admitted_ranks),
+        sorted(state.committed_ranks),
+        sorted(state.ready_ranks),
+        state.last_error,
+    )
 
 
 def _get_global_tcp_store():
@@ -157,7 +189,17 @@ def record_recovery_acknowledgement(
             raise RuntimeError("Recovery acknowledgement key contains invalid data.")
     else:
         store.set(key, b"1")
-    return all(store.check([_ack_key(state, stage, member)]) for member in expected)
+    complete = all(store.check([_ack_key(state, stage, member)]) for member in expected)
+    logger.debug(
+        "[Elastic EP][allocation-recovery] acknowledgement operation=%s "
+        "stage=%s rank=%d complete=%s expected=%s",
+        state.operation.operation_id,
+        stage,
+        rank,
+        complete,
+        sorted(expected),
+    )
+    return complete
 
 
 def advance_recovery_from_acknowledgements(
@@ -427,6 +469,7 @@ def register_recovery_operation(
             )
     else:
         store.set(replacement_key, operation.operation_id.encode())
+    _log_transition(None, existing)
     return existing
 
 
@@ -493,4 +536,5 @@ def persist_recovery_state(
             )
     else:
         store.set(key, desired_payload)
+    _log_transition(previous.phase.value, state)
     return state

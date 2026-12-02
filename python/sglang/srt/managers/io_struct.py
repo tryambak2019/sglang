@@ -2715,6 +2715,15 @@ class GetElasticEPRecoveryReqOutput(BaseReq, kw_only=True):
     committed_ranks: List[int] = []
     ready_ranks: List[int] = []
     survivor_ranks: List[int] = []
+    runtime_instance_id: Optional[str] = None
+    allocation_id: Optional[str] = None
+    failed_allocation_incarnation: Optional[str] = None
+    replacement_allocation_incarnation: Optional[str] = None
+    topology_generation: Optional[int] = None
+    committed_topology_generation: Optional[int] = None
+    rank_offset: Optional[int] = None
+    rank_count: Optional[int] = None
+    warmup_correlation_id: Optional[str] = None
 
 
 class WarmupElasticEPRecoveryReqInput(BaseReq, kw_only=True):

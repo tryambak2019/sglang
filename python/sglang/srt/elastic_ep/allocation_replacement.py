@@ -70,7 +70,7 @@ class AllocationRetirementPlan:
             )
         if not live_retirees:
             raise RuntimeError(
-                "The complete allocation is already unavailable; use Milestone 1 "
+                "The complete allocation is already unavailable; use fixed-slot "
                 "recovery directly."
             )
         return cls(

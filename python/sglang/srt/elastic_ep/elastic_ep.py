@@ -152,7 +152,7 @@ class ElasticEPState:
     warmup_deadline: Optional[float] = None
     runtime_instance_id: Optional[str] = None
     recovery_operation_id: Optional[str] = None
-    # Milestone 2: an allocation-atomic retirement keeps the committed width and
+    # Allocation-atomic retirement keeps the committed width and
     # clears selected mask bits, including a non-tail hole.
     retirement_operation_id: Optional[str] = None
     pending_retire_ranks: List[int] = field(default_factory=list)
@@ -387,7 +387,7 @@ class ElasticEPStateManager:
         inst.pending_since = None
         inst.has_scaled = True
         # Deliberately do not reset: selected native identities remain inactive
-        # until Milestone 1 readmits the exact allocation range.
+        # until fixed-slot recovery readmits the exact allocation range.
 
     @classmethod
     def fail_selected_retirement(cls, error: str) -> None:

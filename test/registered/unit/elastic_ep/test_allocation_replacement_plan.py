@@ -49,8 +49,8 @@ class TestAllocationRetirementPlan(unittest.TestCase):
         self.assertEqual(plan.survivors, frozenset({0, 1, 4, 5}))
         self.assertFalse(plan.is_high_suffix)
 
-    def test_fully_unavailable_allocation_routes_to_milestone_one(self):
-        with self.assertRaisesRegex(RuntimeError, "Milestone 1"):
+    def test_fully_unavailable_allocation_routes_to_fixed_slot_recovery(self):
+        with self.assertRaisesRegex(RuntimeError, "fixed-slot recovery"):
             _plan(unavailable=(4, 5), active=(0, 1, 2, 3))
 
     def test_fully_live_allocation_is_not_a_replacement_candidate(self):

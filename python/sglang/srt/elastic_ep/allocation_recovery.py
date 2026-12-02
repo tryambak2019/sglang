@@ -131,10 +131,10 @@ class AllocationRecoveryOperation:
         still_live = set(self.rank_range.ranks) - set(context.unavailable_ranks)
         if still_live:
             raise RuntimeError(
-                "Milestone 1 recovery requires the complete allocation to be "
+                "Allocation recovery requires the complete allocation to be "
                 "unavailable; ranks "
-                f"{sorted(still_live)} are still live and require Milestone 2 "
-                "retirement."
+                f"{sorted(still_live)} are still live and require partial "
+                "allocation retirement."
             )
 
 

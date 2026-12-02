@@ -7168,6 +7168,19 @@ class Scheduler(
             committed_ranks=sorted(state.committed_ranks),
             ready_ranks=sorted(state.ready_ranks),
             survivor_ranks=sorted(state.survivor_ranks),
+            runtime_instance_id=state.operation.runtime_instance_id,
+            allocation_id=state.operation.allocation_id,
+            failed_allocation_incarnation=(
+                state.operation.failed_allocation_incarnation
+            ),
+            replacement_allocation_incarnation=(
+                state.operation.replacement_allocation_incarnation
+            ),
+            topology_generation=state.operation.topology_generation,
+            committed_topology_generation=state.committed_topology_generation,
+            rank_offset=state.operation.rank_range.rank_offset,
+            rank_count=state.operation.rank_range.rank_count,
+            warmup_correlation_id=state.warmup_correlation_id,
         )
 
     def handle_observe_elastic_ep_allocation(
@@ -7205,6 +7218,19 @@ class Scheduler(
                 membership_epoch=recv_req.membership_epoch,
             )
             key = publish_membership_observation(observation)
+            logger.info(
+                "[Elastic EP][allocation-recovery] membership-observed "
+                "runtime=%s allocation=%s failed_incarnation=%s "
+                "range=[%d,%d) generation=%d epoch=%d responder_rank=%d",
+                recv_req.runtime_instance_id,
+                recv_req.allocation_id,
+                recv_req.failed_allocation_incarnation,
+                rank_range.rank_offset,
+                rank_range.end,
+                recv_req.topology_generation,
+                recv_req.membership_epoch,
+                get_parallel().dp_rank or 0,
+            )
             return ObserveElasticEPAllocationReqOutput(
                 accepted=True,
                 message="Allocation membership observation retained.",
@@ -7464,6 +7490,22 @@ class Scheduler(
                 raise RuntimeError(
                     "A different Elastic EP membership operation is already pending."
                 )
+            logger.info(
+                "[Elastic EP][allocation-retirement] queued runtime=%s "
+                "operation=%s allocation=%s failed_incarnation=%s "
+                "range=[%d,%d) generation=%d live_retirees=%s survivors=%s "
+                "responder_rank=%d",
+                recv_req.runtime_instance_id,
+                recv_req.operation_id,
+                recv_req.allocation_id,
+                recv_req.failed_allocation_incarnation,
+                rank_range.rank_offset,
+                rank_range.end,
+                recv_req.topology_generation,
+                sorted(plan.live_retirees),
+                sorted(plan.survivors),
+                responder_rank,
+            )
             return output(
                 True,
                 "Allocation retirement queued on the frozen live cohort.",

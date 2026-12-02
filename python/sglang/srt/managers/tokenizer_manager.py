@@ -4453,7 +4453,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return RecoverElasticEPAllocationReqOutput(
                     success=False,
                     message=(
-                        "Milestone 1 requires the complete allocation unavailable; "
+                        "Recovery requires the complete allocation unavailable; "
                         f"ranks {live_target} are still live."
                     ),
                     operation_id=obj.operation_id,
@@ -4534,6 +4534,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if rejected is not None:
                 return rejected
             self._elastic_recovery_pause_event.clear()
+            logger.info(
+                "[Elastic EP][allocation-recovery] authorized runtime=%s "
+                "operation=%s allocation=%s failed_incarnation=%s "
+                "replacement_incarnation=%s range=[%d,%d) generation=%d "
+                "survivors=%s",
+                obj.runtime_instance_id,
+                obj.operation_id,
+                obj.allocation_id,
+                obj.failed_allocation_incarnation,
+                obj.replacement_allocation_incarnation,
+                obj.rank_offset,
+                obj.rank_offset + obj.rank_count,
+                obj.topology_generation,
+                sorted(survivors),
+            )
             task = self._elastic_recovery_task_by_operation.get(obj.operation_id)
             if task is None or task.done():
                 task = asyncio.create_task(
@@ -4592,8 +4607,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return RetireElasticEPAllocationReqOutput(
                     accepted=False,
                     message=(
-                        "Milestone 2 requires both unavailable and live members in "
-                        "the selected allocation."
+                        "Partial allocation retirement requires both unavailable "
+                        "and live members in the selected allocation."
                     ),
                     operation_id=obj.operation_id,
                 )
@@ -4639,6 +4654,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.elastic_operation_id = obj.operation_id
             self.elastic_scale_phase = "selected_retirement"
             self.elastic_retired_ranks = []
+            logger.info(
+                "[Elastic EP][allocation-retirement] accepted runtime=%s "
+                "operation=%s allocation=%s failed_incarnation=%s "
+                "range=[%d,%d) generation=%d live_retirees=%s survivors=%s",
+                obj.runtime_instance_id,
+                obj.operation_id,
+                obj.allocation_id,
+                obj.failed_allocation_incarnation,
+                obj.rank_offset,
+                obj.rank_offset + obj.rank_count,
+                obj.topology_generation,
+                sorted(live_retirees),
+                sorted(survivors),
+            )
             return replies[0]
 
     async def _drive_elastic_recovery_warmup(
@@ -4661,6 +4690,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if status.terminal:
                     if status.recovery_phase == "ready":
                         self._elastic_recovery_pause_event.set()
+                        logger.info(
+                            "[Elastic EP][allocation-recovery] terminal "
+                            "runtime=%s operation=%s phase=ready",
+                            runtime_instance_id,
+                            operation_id,
+                        )
                     return
                 target_active = all(
                     rank < len(self.elastic_active_rank_status)
@@ -4698,6 +4733,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                     if final.recovery_phase == "ready":
                         self._elastic_recovery_pause_event.set()
+                        logger.info(
+                            "[Elastic EP][allocation-recovery] warmup-complete "
+                            "runtime=%s operation=%s target_ranks=%s",
+                            runtime_instance_id,
+                            operation_id,
+                            sorted(target_ranks),
+                        )
                     return
                 await asyncio.sleep(0.1)
             self.elastic_last_error = (
@@ -4813,7 +4855,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._open_elastic_shrink_gate()
             return
 
-        from sglang.srt.elastic_ep.runtime_topology import commit_runtime_topology
+        from sglang.srt.elastic_ep.runtime_topology import (
+            commit_runtime_topology,
+            get_runtime_topology,
+        )
 
         # ElasticScaleUpdateReq is emitted only after the merged scale FSM commits
         # membership and crosses its ready barrier. It is therefore the existing
@@ -4828,8 +4873,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.elastic_scale_phase = "serving_degraded"
             self.elastic_last_error = None
             self.elastic_retired_ranks = list(msg.retired_ranks)
+            topology = get_runtime_topology()
+            logger.info(
+                "[Elastic EP][allocation-retirement] committed operation=%s "
+                "retired_ranks=%s topology_generation=%s phase=serving_degraded",
+                self.elastic_operation_id,
+                sorted(msg.retired_ranks),
+                topology.topology_generation if topology is not None else None,
+            )
             # Keep user admission closed. The controller can now fence/terminate
-            # the complete range and invoke Milestone 1 with the new generation.
+            # the complete range and invoke fixed-slot recovery with the new generation.
             return
         self.elastic_worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size
