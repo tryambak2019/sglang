@@ -14,6 +14,7 @@ SGLANG_IMAGE="${SGLANG_IMAGE:-}"
 EXPECTED_IMAGE_ID="${EXPECTED_IMAGE_ID:-}"
 EXPECTED_CANDIDATE_SHA="${EXPECTED_CANDIDATE_SHA:-$REVISED_M1_SHA}"
 EXPECTED_MILESTONE="${EXPECTED_MILESTONE:-m1}"
+EXPECTED_VALIDATION_REVISION="${EXPECTED_VALIDATION_REVISION:-}"
 NAMESPACE_PREFIX="${NAMESPACE_PREFIX:-sglang-elastic-ep-35376}"
 MODEL="${MODEL:-deepseek-ai/DeepSeek-V2-Lite-Chat}"
 MODEL_REVISION="${MODEL_REVISION:-85864749cd611b4353ce1decdb286193298f64c7}"
@@ -50,6 +51,10 @@ CURRENT_SCENARIO_DIR=""
 PORT_FORWARD_PID=""
 IMPLEMENTATION_PHASE=false
 FINALIZED=false
+CLEANUP_STATUS="NOT_STARTED"
+FAILURE_COMMAND=""
+FAILURE_LINE=""
+FAILURE_EXIT_CODE=""
 
 EVENT_LOG="$EVIDENCE_DIR/events.log"
 STAGE_LOG="$EVIDENCE_DIR/stages.tsv"
@@ -99,6 +104,9 @@ mark_stage() {
 }
 
 die() {
+  FAILURE_COMMAND="${BASH_COMMAND:-}"
+  FAILURE_LINE="${BASH_LINENO[0]:-0}"
+  FAILURE_EXIT_CODE=1
   VERDICT_REASON="$*"
   if [[ "$IMPLEMENTATION_PHASE" == true ]]; then
     VERDICT="NO"
@@ -153,18 +161,50 @@ cleanup_namespace() {
   stop_port_forward
   [[ -n "$CURRENT_NAMESPACE" ]] || return 0
   if [[ "$KEEP_RESOURCES" == true ]]; then
+    CLEANUP_STATUS="RESOURCES_RETAINED"
     emit WARNING "preserving namespace=$CURRENT_NAMESPACE because KEEP_RESOURCES=true"
     return 0
   fi
   emit INFO "deleting and verifying namespace=$CURRENT_NAMESPACE"
   kube delete namespace "$CURRENT_NAMESPACE" --wait=true \
     --timeout="${CLEANUP_TIMEOUT_SECONDS}s" \
-    > "$EVIDENCE_DIR/${CURRENT_NAMESPACE}.cleanup.txt" 2>&1 || return 1
+    > "$EVIDENCE_DIR/${CURRENT_NAMESPACE}.cleanup.txt" 2>&1 || {
+      CLEANUP_STATUS="CLEANUP_FAILED"
+      return 1
+    }
   if kube get namespace "$CURRENT_NAMESPACE" >/dev/null 2>&1; then
+    CLEANUP_STATUS="CLEANUP_FAILED"
     emit FAILURE "namespace still exists after cleanup: $CURRENT_NAMESPACE"
     return 1
   fi
+  CLEANUP_STATUS="VERIFIED_DELETED"
   emit INFO "cleanup verified namespace=$CURRENT_NAMESPACE"
+}
+
+render_shareable_result() {
+  echo '===== SGLANG_35376_RESULT_BEGIN ====='
+  echo "verdict=$VERDICT"
+  echo "reason=$VERDICT_REASON"
+  echo "run_id=$RUN_ID"
+  echo "candidate_commit=$EXPECTED_CANDIDATE_SHA"
+  echo "validation_revision=$EXPECTED_VALIDATION_REVISION"
+  echo "image=$SGLANG_IMAGE"
+  echo "image_digest=$EXPECTED_IMAGE_ID"
+  echo "model=$MODEL@$MODEL_REVISION"
+  echo "cleanup=$CLEANUP_STATUS"
+  while IFS=$'\t' read -r scenario result detail; do
+    [[ -n "$scenario" ]] || continue
+    echo "scenario.$scenario=$result | $detail"
+  done < "$RESULTS_FILE"
+  [[ -z "$FAILURE_LINE" ]] || echo "failure_line=$FAILURE_LINE"
+  [[ -z "$FAILURE_EXIT_CODE" ]] || echo "failure_exit_code=$FAILURE_EXIT_CODE"
+  [[ -z "$FAILURE_COMMAND" ]] || echo "failure_command=$FAILURE_COMMAND"
+  echo "summary=$EVIDENCE_DIR/SUMMARY.md"
+  echo "events=$EVENT_LOG"
+  if [[ -n "$CURRENT_SCENARIO_DIR" ]]; then
+    echo "current_scenario_evidence=$CURRENT_SCENARIO_DIR"
+  fi
+  echo '===== SGLANG_35376_RESULT_END ====='
 }
 
 write_summary() {
@@ -179,9 +219,19 @@ write_summary() {
     echo "- Candidate image: \`$SGLANG_IMAGE\`"
     echo "- Expected image ID: \`$EXPECTED_IMAGE_ID\`"
     echo "- Expected candidate: \`$EXPECTED_CANDIDATE_SHA\` ($EXPECTED_MILESTONE)"
+    echo "- Validation revision: \`$EXPECTED_VALIDATION_REVISION\`"
     echo "- Revised M1 commit: \`$REVISED_M1_SHA\`"
     echo "- Model: \`$MODEL@$MODEL_REVISION\`"
     echo "- Scenarios: \`$SCENARIOS\`"
+    echo "- Cleanup: \`$CLEANUP_STATUS\`"
+    [[ -z "$FAILURE_LINE" ]] || echo "- Failure line: \`$FAILURE_LINE\`"
+    [[ -z "$FAILURE_COMMAND" ]] || echo "- Failure command: \`$FAILURE_COMMAND\`"
+    echo
+    echo '## Immediately shareable result'
+    echo
+    echo '```text'
+    render_shareable_result
+    echo '```'
     echo
     echo '## Scenario results'
     echo
@@ -240,13 +290,11 @@ finalize() {
     VERDICT_REASON="all selected scenarios passed"
   fi
   write_summary || true
-  tar -czf "${EVIDENCE_DIR}.tar.gz" -C "$(dirname "$EVIDENCE_DIR")" \
-    "$(basename "$EVIDENCE_DIR")" || true
   printf 'FINAL_VERDICT=%s\n' "$VERDICT"
   printf 'SUMMARY_PATH=%s\n' "$EVIDENCE_DIR/SUMMARY.md"
   printf 'EVIDENCE_DIR=%s\n' "$EVIDENCE_DIR"
-  printf 'EVIDENCE_ARCHIVE=%s.tar.gz\n' "$EVIDENCE_DIR"
   printf 'ARTIFACT_ROOT=%s\n' "$ARTIFACT_ROOT"
+  render_shareable_result
   exit "$rc"
 }
 
@@ -256,6 +304,7 @@ validate_inputs() {
   [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || die "EXPECTED_IMAGE_ID must be sha256:<64 hex>"
   [[ "${SGLANG_IMAGE##*@}" == "$EXPECTED_IMAGE_ID" ]] || die "image reference and EXPECTED_IMAGE_ID differ"
   [[ "$EXPECTED_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || die "EXPECTED_CANDIDATE_SHA must be a full commit"
+  [[ "$EXPECTED_VALIDATION_REVISION" =~ ^[0-9a-f]{40}$ ]] || die "EXPECTED_VALIDATION_REVISION must be a full commit"
   [[ "$EXPECTED_MILESTONE" == m1 ]] || die "EXPECTED_MILESTONE must be m1"
   [[ -n "$RDMA_RESOURCE_KEY" && -n "$UCX_TLS" && -n "$UCX_NET_DEVICES" && -n "$MOONCAKE_IB_DEVICE" ]] || \
     die "RDMA_RESOURCE_KEY, UCX_TLS, UCX_NET_DEVICES, and MOONCAKE_IB_DEVICE are required"
