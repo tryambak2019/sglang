@@ -39,7 +39,8 @@ CLEANUP_TIMEOUT_SECONDS="${CLEANUP_TIMEOUT_SECONDS:-300}"
 KEEP_RESOURCES="${KEEP_RESOURCES:-false}"
 LOCAL_PORT="${LOCAL_PORT:-21000}"
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dt%H%M%Sz)}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-$(pwd)/elastic-ep-35376-evidence-${RUN_ID}}"
+readonly ARTIFACT_ROOT="$(pwd -P)/sglang-35376-validation-artifacts"
+readonly EVIDENCE_DIR="$ARTIFACT_ROOT/evidence-$RUN_ID"
 
 VERDICT="INCONCLUSIVE"
 VERDICT_REASON="campaign did not complete"
@@ -50,11 +51,33 @@ PORT_FORWARD_PID=""
 IMPLEMENTATION_PHASE=false
 FINALIZED=false
 
-mkdir -p "$EVIDENCE_DIR"
 EVENT_LOG="$EVIDENCE_DIR/events.log"
 STAGE_LOG="$EVIDENCE_DIR/stages.tsv"
 RESULTS_FILE="$EVIDENCE_DIR/results.tsv"
-touch "$EVENT_LOG" "$STAGE_LOG" "$RESULTS_FILE"
+
+prepare_artifact_root() {
+  local current_dir target_parent target_name runner_source
+  current_dir="$(pwd -P)"
+  target_parent="$(dirname "$ARTIFACT_ROOT")"
+  target_name="$(basename "$ARTIFACT_ROOT")"
+  if [[ "$target_parent" != "$current_dir" || \
+        "$target_name" != sglang-35376-validation-artifacts ]]; then
+    printf 'Refusing unsafe artifact root: %s\n' "$ARTIFACT_ROOT" >&2
+    return 1
+  fi
+  if [[ -e "$ARTIFACT_ROOT" || -L "$ARTIFACT_ROOT" ]]; then
+    rm -rf -- "$ARTIFACT_ROOT"
+  fi
+  mkdir -p "$EVIDENCE_DIR"
+  touch "$ARTIFACT_ROOT/.sglang-35376-artifact-root"
+  touch "$EVENT_LOG" "$STAGE_LOG" "$RESULTS_FILE"
+  runner_source="${BASH_SOURCE[0]:-stdin}"
+  printf '%s\n' "$runner_source" > "$ARTIFACT_ROOT/runner-source.txt"
+  if [[ -r "$runner_source" ]]; then
+    cp -- "$runner_source" \
+      "$ARTIFACT_ROOT/run_elastic_ep_allocation_replacement_k8s.sh"
+  fi
+}
 
 emit() {
   local level="$1"
@@ -146,6 +169,7 @@ write_summary() {
     echo '# Elastic EP #35376 conformance summary'
     echo
     echo "- Run ID: \`$RUN_ID\`"
+    echo "- Artifact root: \`$ARTIFACT_ROOT\`"
     echo "- Final verdict: **$VERDICT**"
     echo "- Reason: $VERDICT_REASON"
     echo "- Candidate image: \`$SGLANG_IMAGE\`"
@@ -218,6 +242,7 @@ finalize() {
   printf 'SUMMARY_PATH=%s\n' "$EVIDENCE_DIR/SUMMARY.md"
   printf 'EVIDENCE_DIR=%s\n' "$EVIDENCE_DIR"
   printf 'EVIDENCE_ARCHIVE=%s.tar.gz\n' "$EVIDENCE_DIR"
+  printf 'ARTIFACT_ROOT=%s\n' "$ARTIFACT_ROOT"
   exit "$rc"
 }
 
@@ -732,6 +757,7 @@ main() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  prepare_artifact_root
   trap finalize EXIT
   trap 'VERDICT_REASON="interrupted by signal"; exit 130' INT TERM
   main "$@"
