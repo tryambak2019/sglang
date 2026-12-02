@@ -76,6 +76,10 @@ prepare_artifact_root() {
   if [[ -r "$runner_source" ]]; then
     cp -- "$runner_source" \
       "$ARTIFACT_ROOT/run_elastic_ep_allocation_replacement_k8s.sh"
+    if [[ "$(dirname "$runner_source")" == . && \
+          "$(basename "$runner_source")" == .sglang-35376-runner.tmp ]]; then
+      rm -f -- "$runner_source"
+    fi
   fi
 }
 
