@@ -67,7 +67,7 @@ ENV PYTHONPATH=/opt/candidate-source/python \
     SGLANG_35376_MILESTONE_1_COMMIT=${MILESTONE_1_COMMIT}
 
 LABEL org.opencontainers.image.title="SGLang Elastic EP #35376 candidate" \
-      org.opencontainers.image.description="Immutable M1 or M2 source overlay for Elastic EP allocation recovery validation" \
+      org.opencontainers.image.description="Immutable revised M1 source overlay for allocation-atomic Elastic EP recovery validation" \
       org.opencontainers.image.revision=${CANDIDATE_COMMIT} \
       ai.sglang.elastic-ep.milestone=${CANDIDATE_MILESTONE} \
       ai.sglang.elastic-ep.milestone-1.revision=${MILESTONE_1_COMMIT} \
@@ -102,7 +102,7 @@ RUN set -eux; \
       /opt/candidate-source/test/registered/unit/elastic_ep/test_allocation_recovery_store.py \
       /opt/candidate-source/test/registered/unit/elastic_ep/test_fan_out_straggler.py \
       -q; \
-    if [ "${CANDIDATE_MILESTONE}" = m2 ]; then \
+    if [ "${CANDIDATE_MILESTONE}" = m1 ] || [ "${CANDIDATE_MILESTONE}" = m2 ]; then \
       PYTHONPATH=/opt/candidate-source/python python -m pytest -p no:cacheprovider \
         /opt/candidate-source/test/registered/unit/elastic_ep/test_allocation_replacement_plan.py \
         -q; \

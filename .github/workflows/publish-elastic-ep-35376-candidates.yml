@@ -26,4 +26,4 @@ jobs:
     with:
       foundation_image: ghcr.io/tryambak2019/sglang-35376-foundation@sha256:da345361f1ef6ddcd730591442419ca3733313d5e2ce5221d9a87e68bafc426c
       foundation_digest: sha256:da345361f1ef6ddcd730591442419ca3733313d5e2ce5221d9a87e68bafc426c
-      candidate: both
+      candidate: m1
