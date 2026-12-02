@@ -7,17 +7,16 @@
 
 set -Eeuo pipefail
 
-readonly EXPECTED_M1_SHA="790590829c8e26ca9c1e9223b1717145905d4bdc"
-readonly EXPECTED_M2_SHA="482934885de4a783f4c99262bfd015458c681586"
+readonly REVISED_M1_SHA="995a40b48ac7c74a3bc776c15368b5f06bf6dc5b"
 readonly APP="sglang-elastic-ep-35376"
 
 SGLANG_IMAGE="${SGLANG_IMAGE:-}"
 EXPECTED_IMAGE_ID="${EXPECTED_IMAGE_ID:-}"
-EXPECTED_CANDIDATE_SHA="${EXPECTED_CANDIDATE_SHA:-$EXPECTED_M2_SHA}"
-EXPECTED_MILESTONE="${EXPECTED_MILESTONE:-m2}"
+EXPECTED_CANDIDATE_SHA="${EXPECTED_CANDIDATE_SHA:-$REVISED_M1_SHA}"
+EXPECTED_MILESTONE="${EXPECTED_MILESTONE:-m1}"
 NAMESPACE_PREFIX="${NAMESPACE_PREFIX:-sglang-elastic-ep-35376}"
-MODEL="${MODEL:-Qwen/Qwen1.5-MoE-A2.7B-Chat}"
-MODEL_REVISION="${MODEL_REVISION:-ec052fda178e241c7c443468d2fa1db6618996be}"
+MODEL="${MODEL:-deepseek-ai/DeepSeek-V2-Lite-Chat}"
+MODEL_REVISION="${MODEL_REVISION:-85864749cd611b4353ce1decdb286193298f64c7}"
 GPU_RESOURCE_KEY="${GPU_RESOURCE_KEY:-nvidia.com/gpu}"
 GPU_RESOURCE_COUNT="${GPU_RESOURCE_COUNT:-2}"
 RDMA_RESOURCE_KEY="${RDMA_RESOURCE_KEY:-}"
@@ -31,7 +30,7 @@ HF_CACHE_PVC="${HF_CACHE_PVC:-}"
 IMAGE_PULL_SECRET="${IMAGE_PULL_SECRET:-}"
 NODE_SELECTOR_KEY="${NODE_SELECTOR_KEY:-}"
 NODE_SELECTOR_VALUE="${NODE_SELECTOR_VALUE:-}"
-SCENARIOS="${SCENARIOS:-m1-tail,m1-non-tail,m2-partial-tail,m2-partial-non-tail}"
+SCENARIOS="${SCENARIOS:-m1-tail,m1-non-tail,m1-partial-tail,m1-partial-non-tail}"
 STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-1800}"
 RECOVERY_TIMEOUT_SECONDS="${RECOVERY_TIMEOUT_SECONDS:-1200}"
 REQUEST_TIMEOUT_SECONDS="${REQUEST_TIMEOUT_SECONDS:-180}"
@@ -124,7 +123,7 @@ write_summary() {
     echo "- Candidate image: \`$SGLANG_IMAGE\`"
     echo "- Expected image ID: \`$EXPECTED_IMAGE_ID\`"
     echo "- Expected candidate: \`$EXPECTED_CANDIDATE_SHA\` ($EXPECTED_MILESTONE)"
-    echo "- M1 foundation: \`$EXPECTED_M1_SHA\`"
+    echo "- Revised M1 commit: \`$REVISED_M1_SHA\`"
     echo "- Model: \`$MODEL@$MODEL_REVISION\`"
     echo "- Scenarios: \`$SCENARIOS\`"
     echo
@@ -189,7 +188,7 @@ validate_inputs() {
   [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || die "EXPECTED_IMAGE_ID must be sha256:<64 hex>"
   [[ "${SGLANG_IMAGE##*@}" == "$EXPECTED_IMAGE_ID" ]] || die "image reference and EXPECTED_IMAGE_ID differ"
   [[ "$EXPECTED_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || die "EXPECTED_CANDIDATE_SHA must be a full commit"
-  [[ "$EXPECTED_MILESTONE" =~ ^m[12]$ ]] || die "EXPECTED_MILESTONE must be m1 or m2"
+  [[ "$EXPECTED_MILESTONE" == m1 ]] || die "EXPECTED_MILESTONE must be m1"
   [[ -n "$RDMA_RESOURCE_KEY" && -n "$UCX_TLS" && -n "$UCX_NET_DEVICES" && -n "$MOONCAKE_IB_DEVICE" ]] || \
     die "RDMA_RESOURCE_KEY, UCX_TLS, UCX_NET_DEVICES, and MOONCAKE_IB_DEVICE are required"
   [[ "$GPU_RESOURCE_COUNT" == 2 ]] || die "this allocation-width campaign requires GPU_RESOURCE_COUNT=2"
@@ -289,8 +288,11 @@ $(yaml_optional_selector)
             $geometry \
             --dist-init-addr "$service:26555" \
             --enable-dp-lm-head \
+            --chunked-prefill-size 6144 \
             --elastic-ep-backend mooncake \
             --moe-a2a-backend nixl \
+            --deepep-mode low_latency \
+            --disable-flashinfer-autotune \
             --load-balance-method round_robin \
             --enable-eplb --ep-num-redundant-experts 2 \
             --moe-dense-tp-size 1 \
@@ -311,6 +313,8 @@ $(yaml_optional_selector)
           value: never
         - name: SGLANG_NIXL_EP_BF16_DISPATCH
           value: "1"
+        - name: SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+          value: "1024"
         - name: SGLANG_TCP_STORE_PORT
           value: "$SGLANG_TCP_STORE_PORT"
         - name: UCX_TLS
@@ -420,15 +424,12 @@ run_scenario() {
   CURRENT_SCENARIO="$scenario"
   IMPLEMENTATION_PHASE=false
   case "$scenario" in
-    m1-tail) mode=m1; target_offset=4; target_index=2 ;;
-    m1-non-tail) mode=m1; target_offset=2; target_index=1 ;;
-    m2-partial-tail) mode=m2; target_offset=4; target_index=2 ;;
-    m2-partial-non-tail) mode=m2; target_offset=2; target_index=1 ;;
+    m1-tail) mode=complete; target_offset=4; target_index=2 ;;
+    m1-non-tail) mode=complete; target_offset=2; target_index=1 ;;
+    m1-partial-tail) mode=partial; target_offset=4; target_index=2 ;;
+    m1-partial-non-tail) mode=partial; target_offset=2; target_index=1 ;;
     *) die "unknown scenario: $scenario" ;;
   esac
-  if [[ "$mode" == m2 && "$EXPECTED_MILESTONE" != m2 ]]; then
-    die "M2 scenario requested with a non-M2 candidate"
-  fi
 
   local scenario_token="${scenario//-/_}"
   CURRENT_NAMESPACE="${NAMESPACE_PREFIX}-${scenario//_/-}-${RUN_ID,,}"
@@ -486,7 +487,7 @@ EOF
   membership_epoch="$(date +%s)"
 
   IMPLEMENTATION_PHASE=true
-  if [[ "$mode" == m1 ]]; then
+  if [[ "$mode" == complete ]]; then
     kube -n "$CURRENT_NAMESPACE" delete pod "$target_pod" --wait=false > "$dir/fault.txt"
     mark_stage "$scenario" fault INJECTED "complete allocation deleted"
   else
@@ -503,7 +504,7 @@ EOF
   wait_state '.is_scaling_elastic_ep == true' "$dir/state-faulted.json" || \
     { capture_cluster "$dir"; die "$scenario fault was not observed"; }
 
-  if [[ "$mode" == m2 ]]; then
+  if [[ "$mode" == partial ]]; then
     local retire_body
     retire_body="$(jq -nc \
       --arg runtime "$runtime" --arg operation "retire-$operation" \
